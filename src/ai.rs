@@ -29,6 +29,11 @@ const FALLBACK_MODELS: &[&str] = &[
     "claude-sonnet-5-5",
 ];
 
+/// 모델이 거절(`stop_reason: "refusal"`)했을 때 사용자에게 보이는 오류.
+const REFUSED: &str = "모델이 요청을 거절했습니다";
+
+type HttpResponse = ureq::http::Response<ureq::Body>;
+
 /// 설정에서 온 AI 선택 (요청 스레드로 넘기므로 복사본).
 #[derive(Clone)]
 pub struct AiSettings {
@@ -185,7 +190,7 @@ fn read_sse(reader: impl BufRead, on_text: &mut dyn FnMut(&str)) -> Result<(), S
         };
         match parse_sse_data(data.trim_start()) {
             SseEvent::Text(text) => on_text(&text),
-            SseEvent::Refusal => return Err("모델이 요청을 거절했습니다".to_string()),
+            SseEvent::Refusal => return Err(REFUSED.to_string()),
             SseEvent::Error(msg) => return Err(format!("API 오류: {msg}")),
             SseEvent::Other => {}
         }
@@ -195,22 +200,35 @@ fn read_sse(reader: impl BufRead, on_text: &mut dyn FnMut(&str)) -> Result<(), S
 
 /// Ollama `/api/chat` 스트림 (줄마다 JSON 하나).
 fn ollama_stream(system: &str, user: &str, on_text: &mut dyn FnMut(&str)) -> Result<(), String> {
+    let response = ollama_post(system, user, true)?;
+    read_ndjson(BufReader::new(response.into_body().into_reader()), on_text)
+}
+
+/// Ollama `/api/chat` 요청. `stream`이면 응답이 줄마다 JSON 하나로 온다.
+fn ollama_post(system: &str, user: &str, stream: bool) -> Result<HttpResponse, String> {
     let (base, model) = ollama_target();
     let body = json!({
         "model": model,
-        "stream": true,
+        "stream": stream,
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": user},
         ],
     });
-    let response = ureq::post(format!("{base}/api/chat"))
+    ureq::post(format!("{base}/api/chat"))
         .header("content-type", "application/json")
         .send(body.to_string())
         .map_err(|e| {
             format!("Ollama 요청 실패 ({e}). ANTHROPIC_API_KEY를 설정하거나 Ollama를 실행하세요")
-        })?;
-    read_ndjson(BufReader::new(response.into_body().into_reader()), on_text)
+        })
+}
+
+/// 스트리밍하지 않는 응답 본문을 JSON으로 읽는다.
+fn read_json(mut response: HttpResponse) -> Result<Value, String> {
+    response
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("응답 파싱 실패: {e}"))
 }
 
 /// Ollama 스트림 본문 (줄마다 JSON 하나, `done: true`로 끝난다).
@@ -267,7 +285,7 @@ fn supports_effort(model: &str) -> bool {
         || model.starts_with("claude-sonnet-4-0"))
 }
 
-fn anthropic_post(api_key: &str, body: &Value) -> Result<ureq::http::Response<ureq::Body>, String> {
+fn anthropic_post(api_key: &str, body: &Value) -> Result<HttpResponse, String> {
     let mut request = ureq::post("https://api.anthropic.com/v1/messages")
         .header("x-api-key", api_key)
         .header("anthropic-version", "2023-06-01")
@@ -308,15 +326,10 @@ pub fn generate_command(
 /// Anthropic Messages API (raw HTTP — Rust는 공식 SDK가 없어 cURL 형태를 따른다).
 fn anthropic(api_key: &str, model: &str, user: &str) -> Result<String, String> {
     let body = request_body(model, SYSTEM_PROMPT, user);
-    let mut response = anthropic_post(api_key, &body)?;
-
-    let value: Value = response
-        .body_mut()
-        .read_json()
-        .map_err(|e| format!("응답 파싱 실패: {e}"))?;
+    let value = read_json(anthropic_post(api_key, &body)?)?;
 
     if value["stop_reason"] == "refusal" {
-        return Err("모델이 요청을 거절했습니다".to_string());
+        return Err(REFUSED.to_string());
     }
 
     let text: String = value["content"]
@@ -331,42 +344,27 @@ fn anthropic(api_key: &str, model: &str, user: &str) -> Result<String, String> {
         })
         .unwrap_or_default();
 
-    if text.is_empty() {
-        return Err("빈 응답".to_string());
-    }
-    Ok(text)
+    non_empty(text)
 }
 
 /// 로컬 Ollama (/api/chat).
 fn ollama(user: &str) -> Result<String, String> {
-    let (base, model) = ollama_target();
+    let value = read_json(ollama_post(SYSTEM_PROMPT, user, false)?)?;
+    non_empty(
+        value["message"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+    )
+}
 
-    let body = json!({
-        "model": model,
-        "stream": false,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user},
-        ],
-    });
-
-    let mut response = ureq::post(format!("{base}/api/chat"))
-        .header("content-type", "application/json")
-        .send(body.to_string())
-        .map_err(|e| {
-            format!("Ollama 요청 실패 ({e}). ANTHROPIC_API_KEY를 설정하거나 Ollama를 실행하세요")
-        })?;
-
-    let value: Value = response
-        .body_mut()
-        .read_json()
-        .map_err(|e| format!("응답 파싱 실패: {e}"))?;
-
-    let text = value["message"]["content"].as_str().unwrap_or_default();
+/// 비어 있는 응답 텍스트는 오류다.
+fn non_empty(text: String) -> Result<String, String> {
     if text.is_empty() {
-        return Err("빈 응답".to_string());
+        Err("빈 응답".to_string())
+    } else {
+        Ok(text)
     }
-    Ok(text.to_string())
 }
 
 /// 모델 출력 정리: 코드 펜스/앞뒤 공백 제거, 명령만 남긴다.
