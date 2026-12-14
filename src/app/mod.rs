@@ -115,6 +115,11 @@ impl App {
     fn has_tabs(&self) -> bool {
         self.state.as_ref().is_some_and(|s| !s.tabs.is_empty())
     }
+
+    /// 창을 다시 그리게 한다. 창이 생긴 뒤(`resumed` 이후)에만 부른다.
+    fn request_redraw(&self) {
+        self.state.as_ref().unwrap().window.request_redraw();
+    }
 }
 
 impl State {
@@ -803,7 +808,7 @@ impl ApplicationHandler<AppEvent> for App {
                 self.sys.refresh_cpu_usage();
                 self.sys.refresh_memory();
                 self.reload_config_if_changed();
-                self.state.as_ref().unwrap().window.request_redraw();
+                self.request_redraw();
             }
             AppEvent::AiResult {
                 pane_id,

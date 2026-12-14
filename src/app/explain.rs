@@ -123,7 +123,7 @@ impl App {
             && explain.seq == seq
         {
             explain.text.push_str(&text);
-            self.state.as_ref().unwrap().window.request_redraw();
+            self.request_redraw();
         }
     }
 
@@ -135,7 +135,7 @@ impl App {
                 Some(err) => Status::Failed(err),
                 None => Status::Done,
             };
-            self.state.as_ref().unwrap().window.request_redraw();
+            self.request_redraw();
         }
     }
 
@@ -163,7 +163,7 @@ impl App {
             }
             _ => {}
         }
-        self.state.as_ref().unwrap().window.request_redraw();
+        self.request_redraw();
         true
     }
 }

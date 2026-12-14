@@ -152,7 +152,7 @@ impl App {
                 }
             }
         }
-        self.state.as_ref().unwrap().window.request_redraw();
+        self.request_redraw();
         true
     }
 
