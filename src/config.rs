@@ -3,6 +3,9 @@
 //! 설정 없이도 기본값으로 완결된 경험을 준다는 원칙에 따라, 파일이 없으면
 //! 전부 기본값을 쓴다. 알 수 없는 키/잘못된 값은 조용히 무시하고 기본값 유지.
 
+use std::ops::RangeInclusive;
+use std::str::FromStr;
+
 use crate::paths;
 
 /// 커서 모양 (iTerm2의 Cursor Type과 대응: box/vertical bar/underline).
@@ -189,22 +192,12 @@ impl Config {
             "catppuccin" => return, // 기본값이 이미 catppuccin
             _ => return,            // 알 수 없는 프리셋 무시
         };
-        if let Some(c) = parse_hex(preset.background) {
-            self.background = c;
-        }
-        if let Some(c) = parse_hex(preset.foreground) {
-            self.foreground = c;
-        }
-        if let Some(c) = parse_hex(preset.cursor) {
-            self.cursor = c;
-        }
-        if let Some(c) = parse_hex(preset.selection) {
-            self.selection = c;
-        }
-        for (i, hex) in preset.palette.iter().enumerate() {
-            if let Some(c) = parse_hex(hex) {
-                self.palette[i] = c;
-            }
+        set_color(&mut self.background, preset.background);
+        set_color(&mut self.foreground, preset.foreground);
+        set_color(&mut self.cursor, preset.cursor);
+        set_color(&mut self.selection, preset.selection);
+        for (slot, hex) in self.palette.iter_mut().zip(preset.palette) {
+            set_color(slot, hex);
         }
     }
 
@@ -223,39 +216,17 @@ impl Config {
                     self.apply_preset(value);
                 }
             }
-            "font-size" => {
-                if let Ok(v) = value.parse::<f32>()
-                    && (6.0..=72.0).contains(&v)
-                {
-                    self.font_size = v;
-                }
-            }
+            "font-size" => set_in_range(&mut self.font_size, value, 6.0..=72.0),
             "font-path" => self.font_path = Some(value.to_string()),
             "scrollback" => {
                 if let Ok(v) = value.parse::<usize>() {
                     self.scrollback = v.min(1_000_000);
                 }
             }
-            "background" => {
-                if let Some(c) = parse_hex(value) {
-                    self.background = c;
-                }
-            }
-            "foreground" => {
-                if let Some(c) = parse_hex(value) {
-                    self.foreground = c;
-                }
-            }
-            "cursor-color" => {
-                if let Some(c) = parse_hex(value) {
-                    self.cursor = c;
-                }
-            }
-            "selection-color" => {
-                if let Some(c) = parse_hex(value) {
-                    self.selection = c;
-                }
-            }
+            "background" => set_color(&mut self.background, value),
+            "foreground" => set_color(&mut self.foreground, value),
+            "cursor-color" => set_color(&mut self.cursor, value),
+            "selection-color" => set_color(&mut self.selection, value),
             "cursor-style" => {
                 self.cursor_style = match value.to_lowercase().as_str() {
                     "bar" | "beam" => CursorStyle::Bar,
@@ -284,45 +255,13 @@ impl Config {
                     self.notify_threshold = v;
                 }
             }
-            "background-opacity" => {
-                if let Ok(v) = value.parse::<f32>()
-                    && (0.2..=1.0).contains(&v)
-                {
-                    self.background_opacity = v;
-                }
-            }
-            "kitty-keyboard" => match value.to_lowercase().as_str() {
-                "on" | "true" => self.kitty_keyboard = true,
-                "off" | "false" => self.kitty_keyboard = false,
-                _ => {} // 알 수 없는 값은 무시 — 기본값 유지
-            },
-            "inactive-dim" => {
-                if let Ok(v) = value.parse::<f32>()
-                    && (0.0..=0.8).contains(&v)
-                {
-                    self.inactive_dim = v;
-                }
-            }
-            "block-gutter" => match value.to_lowercase().as_str() {
-                "on" | "true" => self.block_gutter = true,
-                "off" | "false" => self.block_gutter = false,
-                _ => {}
-            },
-            "block-running-color" => {
-                if let Some(c) = parse_hex(value) {
-                    self.block_running = c;
-                }
-            }
-            "block-ok-color" => {
-                if let Some(c) = parse_hex(value) {
-                    self.block_ok = c;
-                }
-            }
-            "block-fail-color" => {
-                if let Some(c) = parse_hex(value) {
-                    self.block_fail = c;
-                }
-            }
+            "background-opacity" => set_in_range(&mut self.background_opacity, value, 0.2..=1.0),
+            "kitty-keyboard" => set_switch(&mut self.kitty_keyboard, value),
+            "inactive-dim" => set_in_range(&mut self.inactive_dim, value, 0.0..=0.8),
+            "block-gutter" => set_switch(&mut self.block_gutter, value),
+            "block-running-color" => set_color(&mut self.block_running, value),
+            "block-ok-color" => set_color(&mut self.block_ok, value),
+            "block-fail-color" => set_color(&mut self.block_fail, value),
             // `keybind = cmd+t = new-tab` — 값 안에 두 번째 `=`가 있다.
             // 검증 없이 원문만 모은다 (해석은 app::action).
             "keybind" => {
@@ -334,10 +273,9 @@ impl Config {
             // palette-0 ~ palette-15: 16색 ANSI 팔레트
             _ if key.starts_with("palette-") => {
                 if let Ok(idx) = key["palette-".len()..].parse::<usize>()
-                    && idx < 16
-                    && let Some(c) = parse_hex(value)
+                    && let Some(slot) = self.palette.get_mut(idx)
                 {
-                    self.palette[idx] = c;
+                    set_color(slot, value);
                 }
             }
             _ => {} // 알 수 없는 키 무시
@@ -386,6 +324,34 @@ pub fn modified() -> Option<std::time::SystemTime> {
         .ok()?
         .modified()
         .ok()
+}
+
+// 값 하나를 필드에 반영하는 규칙. 잘못된 값은 전부 조용히 무시하고 이전 값
+// (기본값 또는 앞 줄의 값)을 유지한다 — 키마다 같은 분기를 반복하지 않도록 모았다.
+
+/// `#rrggbb` 색이면 덮어쓴다.
+fn set_color(slot: &mut [f32; 3], value: &str) {
+    if let Some(c) = parse_hex(value) {
+        *slot = c;
+    }
+}
+
+/// 수로 읽히고 범위 안이면 덮어쓴다.
+fn set_in_range<T: FromStr + PartialOrd>(slot: &mut T, value: &str, range: RangeInclusive<T>) {
+    if let Ok(v) = value.parse::<T>()
+        && range.contains(&v)
+    {
+        *slot = v;
+    }
+}
+
+/// `on`/`true` · `off`/`false` 스위치 (대소문자 무시).
+fn set_switch(slot: &mut bool, value: &str) {
+    match value.to_lowercase().as_str() {
+        "on" | "true" => *slot = true,
+        "off" | "false" => *slot = false,
+        _ => {}
+    }
 }
 
 /// `#rrggbb` 또는 `rrggbb`를 [0,1] RGB로 파싱한다.
@@ -590,6 +556,30 @@ font-size = 20
             !Config::parse("kitty-keyboard = maybe").kitty_keyboard,
             "알 수 없는 값은 기본값 유지"
         );
+    }
+
+    #[test]
+    fn block_gutter_switch_and_colors() {
+        let c = Config::parse(
+            "block-gutter = false\nblock-running-color = #000000\n\
+             block-ok-color = ffffff\nblock-fail-color = nope",
+        );
+        assert!(!c.block_gutter);
+        assert_eq!(c.block_running, [0.0, 0.0, 0.0]);
+        assert_eq!(c.block_ok, [1.0, 1.0, 1.0]);
+        assert_eq!(
+            c.block_fail,
+            Config::default().block_fail,
+            "잘못된 색은 무시"
+        );
+        assert!(Config::parse("block-gutter = off\nblock-gutter = ON").block_gutter);
+    }
+
+    #[test]
+    fn notify_accepts_only_on_off() {
+        // kitty-keyboard·block-gutter와 달리 true/false는 받지 않는다 (기존 동작).
+        assert!(Config::parse("notify = false").notify);
+        assert!(!Config::parse("notify = on\nnotify = off").notify);
     }
 
     #[test]
