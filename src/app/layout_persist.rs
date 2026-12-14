@@ -40,8 +40,7 @@ impl PaneId for u64 {
 
 /// 저장 파일 경로 (mux 소켓과 같은 캐시 디렉터리).
 fn layout_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".cache/eden/layout.json")
+    crate::paths::cache_path_in(&crate::paths::home_or_tmp(), "layout.json")
 }
 
 /// 레이아웃 JSON을 파일에 쓴다. 실패는 조용히 무시한다 — 저장이 안 되면
@@ -89,27 +88,7 @@ fn node_to_ids(node: &PaneNode<Pane>) -> Option<PaneNode<u64>> {
             ratio,
             first,
             second,
-        } => join_split(*dir, *ratio, node_to_ids(first), node_to_ids(second)),
-    }
-}
-
-/// 자식 둘 중 하나가 비면 남은 자식으로 접는다 — `PaneNode::remove`가
-/// 형제를 부모 자리로 올리는 것과 같은 규칙이다.
-fn join_split(
-    dir: SplitDir,
-    ratio: f32,
-    first: Option<PaneNode<u64>>,
-    second: Option<PaneNode<u64>>,
-) -> Option<PaneNode<u64>> {
-    match (first, second) {
-        (Some(a), Some(b)) => Some(PaneNode::Split {
-            dir,
-            ratio,
-            first: Box::new(a),
-            second: Box::new(b),
-        }),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
+        } => PaneNode::join(*dir, *ratio, node_to_ids(first), node_to_ids(second)),
     }
 }
 
@@ -271,7 +250,7 @@ fn prune(node: PaneNode<u64>, alive: &HashSet<u64>) -> Option<PaneNode<u64>> {
             ratio,
             first,
             second,
-        } => join_split(dir, ratio, prune(*first, alive), prune(*second, alive)),
+        } => PaneNode::join(dir, ratio, prune(*first, alive), prune(*second, alive)),
     }
 }
 
@@ -491,9 +470,9 @@ mod tests {
 
     #[test]
     fn snapshot_like_fold_handles_empty_children() {
-        // join_split이 Empty(None) 자식을 remove와 같은 규칙으로 접는지.
-        assert!(join_split(SplitDir::Row, 0.5, None, None).is_none());
-        let folded = join_split(SplitDir::Row, 0.5, Some(leaf(1)), None).unwrap();
+        // PaneNode::join이 Empty(None) 자식을 remove와 같은 규칙으로 접는지.
+        assert!(PaneNode::<u64>::join(SplitDir::Row, 0.5, None, None).is_none());
+        let folded = PaneNode::join(SplitDir::Row, 0.5, Some(leaf(1)), None).unwrap();
         assert_eq!(node_to_json(&folded), node_to_json(&leaf(1)));
     }
 }

@@ -33,11 +33,7 @@ fn display_cwd(cwd: &str) -> String {
     if cwd.is_empty() {
         return "—".to_string();
     }
-    let home = std::env::var("HOME").unwrap_or_default();
-    match cwd.strip_prefix(&home) {
-        Some(rest) if !home.is_empty() => format!("~{rest}"),
-        _ => cwd.to_string(),
-    }
+    crate::paths::abbreviate_home(cwd, &crate::paths::home().unwrap_or_default())
 }
 
 /// cwd에서 상위로 올라가며 `.git/HEAD`를 찾아 현재 브랜치명을 돌려준다.

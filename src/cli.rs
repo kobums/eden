@@ -14,11 +14,13 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{EventListener, WindowSize};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::index::Line;
 use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Processor;
 
 use crate::mux::{self, SessionInfo};
+use crate::paths;
+use crate::session::{TermSize, lines_text};
 
 /// 종료 코드. `wait`가 명령의 종료 코드를 그대로 돌려주므로 나머지는
 /// 셸 관례에서 흔히 쓰지 않는 값으로 골랐다.
@@ -140,7 +142,7 @@ fn cmd_list(args: &[String]) -> i32 {
         Ok(v) => v,
         Err(e) => return fail(e),
     };
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = paths::home().unwrap_or_default();
     let out = if json {
         to_json(&infos)
     } else {
@@ -172,7 +174,7 @@ pub(crate) fn format_table(infos: &[SessionInfo], home: &str) -> String {
                 if i.running { "running" } else { "idle" }.to_string(),
                 i.last_exit.map_or("-".to_string(), |e| e.to_string()),
                 format!("{}x{}", i.cols, i.lines),
-                abbreviate_home(&i.cwd, home),
+                paths::abbreviate_home(&i.cwd, home),
                 i.command.clone(),
             ]);
             row
@@ -207,18 +209,6 @@ pub(crate) fn format_table(infos: &[SessionInfo], home: &str) -> String {
         line(&cells, &mut out);
     }
     out
-}
-
-/// `/Users/me/x` → `~/x`. 홈 자체는 `~`.
-fn abbreviate_home(path: &str, home: &str) -> String {
-    if home.is_empty() {
-        return path.to_string();
-    }
-    match path.strip_prefix(home) {
-        Some("") => "~".to_string(),
-        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
-        _ => path.to_string(),
-    }
 }
 
 /// 기계용 JSON 배열. serde_json은 이미 의존성에 있다.
@@ -342,9 +332,9 @@ fn cmd_send(args: &[String]) -> i32 {
             "-n" | "--no-enter" => enter = false,
             "-r" | "--raw" => raw = true,
             "-w" | "--wait" => wait = true,
-            "--timeout" => match it.next().and_then(|s| s.parse::<f64>().ok()) {
-                Some(secs) => timeout = Some(Duration::from_secs_f64(secs)),
-                None => return usage_error("--timeout 뒤에 초(숫자)가 필요합니다"),
+            "--timeout" => match parse_timeout(it.next()) {
+                Ok(t) => timeout = Some(t),
+                Err(code) => return code,
             },
             "--" => {
                 text.extend(it.by_ref().map(String::as_str));
@@ -397,8 +387,7 @@ fn cmd_send(args: &[String]) -> i32 {
             Err(e) => return fail(e),
         }
         if timeout.is_some_and(|t| started.elapsed() >= t) {
-            eprintln!("eden: 세션 {id}의 명령이 제한 시간 안에 끝나지 않았습니다");
-            return EXIT_TIMEOUT;
+            return timed_out(id);
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -417,9 +406,9 @@ fn cmd_wait(args: &[String]) -> i32 {
     let mut timeout = None;
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--timeout" => match it.next().and_then(|s| s.parse::<f64>().ok()) {
-                Some(secs) => timeout = Some(Duration::from_secs_f64(secs)),
-                None => return usage_error("--timeout 뒤에 초(숫자)가 필요합니다"),
+            "--timeout" => match parse_timeout(it.next()) {
+                Ok(t) => timeout = Some(t),
+                Err(code) => return code,
             },
             other => return usage_error(&format!("알 수 없는 옵션: {other}")),
         }
@@ -438,8 +427,7 @@ fn wait_idle(id: u64, timeout: Option<Duration>) -> i32 {
             Err(e) => return fail(e),
         }
         if timeout.is_some_and(|t| started.elapsed() >= t) {
-            eprintln!("eden: 세션 {id}의 명령이 제한 시간 안에 끝나지 않았습니다");
-            return EXIT_TIMEOUT;
+            return timed_out(id);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -448,6 +436,19 @@ fn wait_idle(id: u64, timeout: Option<Duration>) -> i32 {
 fn no_session(id: u64) -> i32 {
     eprintln!("eden: 세션 {id}이(가) 없습니다");
     EXIT_NO_SESSION
+}
+
+fn timed_out(id: u64) -> i32 {
+    eprintln!("eden: 세션 {id}의 명령이 제한 시간 안에 끝나지 않았습니다");
+    EXIT_TIMEOUT
+}
+
+/// `--timeout` 뒤의 초. 없거나 숫자가 아니면 사용법 오류 코드.
+fn parse_timeout(value: Option<&String>) -> Result<Duration, i32> {
+    match value.and_then(|s| s.parse::<f64>().ok()) {
+        Some(secs) => Ok(Duration::from_secs_f64(secs)),
+        None => Err(usage_error("--timeout 뒤에 초(숫자)가 필요합니다")),
+    }
 }
 
 /// `--raw` 이스케이프 해석. 모르는 이스케이프는 문자 그대로 둔다.
@@ -539,7 +540,7 @@ pub(crate) fn render_replay(
     struct Nop;
     impl EventListener for Nop {}
 
-    let size = Size {
+    let size = TermSize {
         columns: cols.max(1) as usize,
         lines: lines.max(1) as usize,
     };
@@ -560,10 +561,7 @@ pub(crate) fn render_replay(
         0
     };
     let bottom = grid.screen_lines() as i32 - 1;
-    let text = term.bounds_to_string(
-        Point::new(Line(top), Column(0)),
-        Point::new(Line(bottom), Column(grid.columns() - 1)),
-    );
+    let text = lines_text(&term, Line(top), Line(bottom));
     // 화면 아래쪽 빈 줄은 정보가 아니다
     let mut rows: Vec<&str> = text.lines().collect();
     while rows.last().is_some_and(|l| l.trim().is_empty()) {
@@ -579,25 +577,6 @@ pub(crate) fn render_replay(
         out.push('\n');
     }
     out
-}
-
-/// 헤드리스 Term의 크기. session.rs의 `TermSize`와 같지만 그쪽은 GUI 모듈에
-/// 묶여 있어 여기서 따로 둔다.
-struct Size {
-    columns: usize,
-    lines: usize,
-}
-
-impl Dimensions for Size {
-    fn total_lines(&self) -> usize {
-        self.lines
-    }
-    fn screen_lines(&self) -> usize {
-        self.lines
-    }
-    fn columns(&self) -> usize {
-        self.columns
-    }
 }
 
 // ---------------------------------------------------------------- rename / focus
@@ -794,14 +773,6 @@ mod tests {
     #[test]
     fn empty_list_says_so() {
         assert_eq!(format_table(&[], "/Users/me"), "세션 없음\n");
-    }
-
-    #[test]
-    fn home_abbreviation_only_matches_path_boundary() {
-        assert_eq!(abbreviate_home("/Users/me", "/Users/me"), "~");
-        assert_eq!(abbreviate_home("/Users/me/x", "/Users/me"), "~/x");
-        assert_eq!(abbreviate_home("/Users/meow", "/Users/me"), "/Users/meow");
-        assert_eq!(abbreviate_home("/tmp", ""), "/tmp");
     }
 
     #[test]

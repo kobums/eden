@@ -21,6 +21,7 @@ use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::tty;
 
 use crate::osc::ShellState;
+use crate::paths;
 
 // --- 프레임 태그 ---
 // 클라이언트 → 데몬
@@ -60,8 +61,7 @@ pub const RENAME_TAKEN: u8 = 2;
 
 /// mux 제어 소켓 경로.
 pub fn socket_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    socket_path_for(&home)
+    socket_path_for(&paths::home_or_tmp())
 }
 
 /// `sockaddr_un.sun_path`에 담을 수 있는 최대 경로 길이 (macOS 104바이트,
@@ -75,7 +75,7 @@ const SUN_PATH_MAX: usize = 103;
 /// 데몬과 클라이언트가 같은 규칙으로 계산하므로 항상 서로를 찾고, HOME 해시가
 /// 붙어 있어 서로 다른 HOME(=다른 데몬)의 격리도 유지된다.
 fn socket_path_for(home: &str) -> PathBuf {
-    let path = PathBuf::from(home).join(".cache/eden/mux/control.sock");
+    let path = paths::cache_path_in(home, "mux/control.sock");
     if path.as_os_str().len() <= SUN_PATH_MAX {
         return path;
     }
@@ -168,18 +168,15 @@ impl MuxClient {
     /// 기존 세션에 다시 붙는다.
     pub fn attach(id: u64, ws: WindowSize) -> io::Result<(Self, UnixStream)> {
         let mut stream = connect()?;
-        let mut payload = id.to_le_bytes().to_vec();
-        payload.extend_from_slice(&encode_size(&ws));
-        write_frame(&mut stream, ATTACH, &payload)?;
+        write_frame(&mut stream, ATTACH, &with_id(id, &encode_size(&ws)))?;
         Self::finish_attach(stream)
     }
 
     fn finish_attach(mut stream: UnixStream) -> io::Result<(Self, UnixStream)> {
         let (tag, payload) = read_frame(&mut stream)?;
-        if tag != ATTACHED || payload.len() < 8 {
+        let (ATTACHED, Some(id)) = (tag, session_id(&payload)) else {
             return Err(io::Error::other("attach 실패"));
-        }
-        let id = u64::from_le_bytes(payload[..8].try_into().unwrap());
+        };
         let writer = stream.try_clone()?;
         Ok((
             Self {
@@ -224,21 +221,23 @@ impl MuxClient {
     }
 
     pub fn write(&self, bytes: &[u8]) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = write_frame(&mut *w, INPUT, bytes);
-        }
+        self.send(INPUT, bytes);
     }
 
     pub fn resize(&self, ws: WindowSize) {
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = write_frame(&mut *w, RESIZE, &encode_size(&ws));
-        }
+        self.send(RESIZE, &encode_size(&ws));
     }
 
     /// 세션을 완전히 종료한다 (셸 kill).
     pub fn kill(&self) {
+        self.send(KILL, &[]);
+    }
+
+    /// 쓰기 스트림으로 프레임 하나를 보낸다. 실패는 무시한다 — 소켓이 끊겼으면
+    /// 읽기 스레드가 EOF를 보고 페인을 정리한다.
+    fn send(&self, tag: u8, payload: &[u8]) {
         if let Ok(mut w) = self.writer.lock() {
-            let _ = write_frame(&mut *w, KILL, &[]);
+            let _ = write_frame(&mut *w, tag, payload);
         }
     }
 }
@@ -286,20 +285,22 @@ fn encode_info(infos: &[SessionInfo]) -> Vec<u8> {
         body.push(info.running as u8);
         body.push(info.last_exit.is_some() as u8);
         body.extend_from_slice(&info.last_exit.unwrap_or(0).to_le_bytes());
-        for field in [&info.cwd, &info.command] {
-            let bytes = &field.as_bytes()[..field.len().min(u16::MAX as usize)];
-            body.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
-            body.extend_from_slice(bytes);
-        }
+        put_str16(&mut body, &info.cwd);
+        put_str16(&mut body, &info.command);
         body.extend_from_slice(&info.commands.to_le_bytes());
         body.extend_from_slice(&info.completions.to_le_bytes());
-        let name = &info.name.as_bytes()[..info.name.len().min(u16::MAX as usize)];
-        body.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        body.extend_from_slice(name);
+        put_str16(&mut body, &info.name);
         out.extend_from_slice(&(body.len() as u32).to_le_bytes());
         out.extend_from_slice(&body);
     }
     out
+}
+
+/// `u16 len + bytes` 문자열 필드. u16에 안 담기는 꼬리는 자른다.
+fn put_str16(out: &mut Vec<u8>, s: &str) {
+    let bytes = &s.as_bytes()[..s.len().min(u16::MAX as usize)];
+    out.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    out.extend_from_slice(bytes);
 }
 
 /// `encode_info`의 역. 잘린 페이로드는 읽을 수 있는 레코드까지만 돌려준다.
@@ -386,11 +387,23 @@ fn request(tag: u8, payload: &[u8]) -> io::Result<(u8, Vec<u8>)> {
     }
 }
 
+/// 요청에 맞지 않는 응답 태그.
+fn unexpected_reply(tag: u8) -> io::Error {
+    io::Error::other(format!("예상 밖 응답 0x{tag:02x}"))
+}
+
+/// 세션 ID 뒤에 나머지 페이로드를 붙인 요청 본문.
+fn with_id(id: u64, rest: &[u8]) -> Vec<u8> {
+    let mut payload = id.to_le_bytes().to_vec();
+    payload.extend_from_slice(rest);
+    payload
+}
+
 /// `OK` 응답을 bool로.
 fn ok_reply(reply: (u8, Vec<u8>)) -> io::Result<bool> {
     match reply {
         (OK, payload) => Ok(payload.first().copied().unwrap_or(0) == 1),
-        (tag, _) => Err(io::Error::other(format!("예상 밖 응답 0x{tag:02x}"))),
+        (tag, _) => Err(unexpected_reply(tag)),
     }
 }
 
@@ -398,15 +411,13 @@ fn ok_reply(reply: (u8, Vec<u8>)) -> io::Result<bool> {
 pub fn list_info() -> io::Result<Vec<SessionInfo>> {
     match request(LIST_INFO, &[])? {
         (SESSION_INFO, payload) => Ok(decode_info(&payload)),
-        (tag, _) => Err(io::Error::other(format!("예상 밖 응답 0x{tag:02x}"))),
+        (tag, _) => Err(unexpected_reply(tag)),
     }
 }
 
 /// 지정 세션의 PTY에 바이트를 쓴다. 세션이 없으면 Ok(false).
 pub fn send(id: u64, bytes: &[u8]) -> io::Result<bool> {
-    let mut payload = id.to_le_bytes().to_vec();
-    payload.extend_from_slice(bytes);
-    ok_reply(request(SEND, &payload)?)
+    ok_reply(request(SEND, &with_id(id, bytes))?)
 }
 
 /// 리플레이 버퍼 스냅샷 — (cols, lines, bytes). 세션이 없으면 Ok(None).
@@ -418,7 +429,7 @@ pub fn peek(id: u64) -> io::Result<Option<(u16, u16, Vec<u8>)>> {
             Ok(Some((cols, lines, payload[4..].to_vec())))
         }
         (OK, _) => Ok(None),
-        (tag, _) => Err(io::Error::other(format!("예상 밖 응답 0x{tag:02x}"))),
+        (tag, _) => Err(unexpected_reply(tag)),
     }
 }
 
@@ -427,13 +438,11 @@ pub fn spawn(ws: WindowSize, cwd: Option<&str>) -> io::Result<u64> {
     let mut payload = encode_size(&ws).to_vec();
     payload.extend_from_slice(cwd.unwrap_or("").as_bytes());
     match request(SPAWN, &payload)? {
-        (CREATED, payload) if payload.len() >= 8 => {
-            Ok(u64::from_le_bytes(payload[..8].try_into().unwrap()))
-        }
+        (CREATED, payload) => session_id(&payload).ok_or_else(|| unexpected_reply(CREATED)),
         (OK, _) => Err(io::Error::other(
             "세션 생성 실패 (작업 디렉터리를 확인하세요)",
         )),
-        (tag, _) => Err(io::Error::other(format!("예상 밖 응답 0x{tag:02x}"))),
+        (tag, _) => Err(unexpected_reply(tag)),
     }
 }
 
@@ -444,11 +453,9 @@ pub fn kill_id(id: u64) -> io::Result<bool> {
 
 /// 세션 이름 지정. 응답은 `RENAME_OK` / `RENAME_NO_SESSION` / `RENAME_TAKEN`.
 pub fn rename(id: u64, name: &str) -> io::Result<u8> {
-    let mut payload = id.to_le_bytes().to_vec();
-    payload.extend_from_slice(name.as_bytes());
-    match request(RENAME, &payload)? {
+    match request(RENAME, &with_id(id, name.as_bytes()))? {
         (OK, payload) => Ok(payload.first().copied().unwrap_or(0)),
-        (tag, _) => Err(io::Error::other(format!("예상 밖 응답 0x{tag:02x}"))),
+        (tag, _) => Err(unexpected_reply(tag)),
     }
 }
 
@@ -565,6 +572,12 @@ impl DaemonSession {
             > 0
     }
 
+    /// PTY 크기를 바꾸고 기억한다 (`eden capture`가 같은 크기로 재생한다).
+    fn resize(&mut self, ws: WindowSize) {
+        self.pty.on_resize(ws);
+        self.size = ws;
+    }
+
     fn hangup(&self) {
         // 셸에 SIGHUP. 리더 스레드가 EOF를 보고 구독자에게 Ended를 알리고
         // 레지스트리에서 제거한다.
@@ -575,7 +588,24 @@ impl DaemonSession {
     }
 }
 
-type Registry = Arc<Mutex<HashMap<u64, Arc<Mutex<DaemonSession>>>>>;
+type SharedSession = Arc<Mutex<DaemonSession>>;
+type Registry = Arc<Mutex<HashMap<u64, SharedSession>>>;
+
+/// 레지스트리에서 세션 하나를 꺼낸다. 레지스트리 잠금은 돌려주기 전에 풀린다.
+fn lookup(registry: &Registry, id: u64) -> Option<SharedSession> {
+    registry.lock().unwrap().get(&id).map(Arc::clone)
+}
+
+/// 레지스트리의 세션 전부. 레지스트리 잠금을 먼저 풀고 세션을 잠그기 위한
+/// 복사본이다 — 둘을 겹쳐 쥐면 세션 정리 경로와 순서가 엇갈려 교착할 수 있다.
+fn snapshot(registry: &Registry) -> Vec<(u64, SharedSession)> {
+    registry
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, s)| (*id, Arc::clone(s)))
+        .collect()
+}
 
 /// 데몬 진입점. 소켓에 바인드하고 연결을 받는다. 반환하지 않는다.
 pub fn run_daemon() -> ! {
@@ -655,30 +685,20 @@ fn handle_connection(
             serve_subscriber(stream, id, session);
         }
         ATTACH => {
-            if payload.len() < 8 {
+            let Some(id) = session_id(&payload) else {
                 return;
-            }
-            let id = u64::from_le_bytes(payload[..8].try_into().unwrap());
-            let session = registry.lock().unwrap().get(&id).map(Arc::clone);
-            if let Some(session) = session {
+            };
+            if let Some(session) = lookup(&registry, id) {
                 // 붙을 때 크기 반영
                 if let Some(ws) = decode_size(&payload[8..]) {
-                    let mut s = session.lock().unwrap();
-                    s.pty.on_resize(ws);
-                    s.size = ws;
+                    session.lock().unwrap().resize(ws);
                 }
                 serve_subscriber(stream, id, session);
             }
         }
         // --- 아래는 CLI용 단발 요청. 응답 하나를 쓰고 연결을 끝낸다. ---
         LIST_INFO => {
-            let sessions: Vec<(u64, Arc<Mutex<DaemonSession>>)> = registry
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(id, s)| (*id, Arc::clone(s)))
-                .collect();
-            let mut infos: Vec<SessionInfo> = sessions
+            let mut infos: Vec<SessionInfo> = snapshot(&registry)
                 .iter()
                 .map(|(id, s)| s.lock().unwrap().info(*id))
                 .collect();
@@ -689,7 +709,7 @@ fn handle_connection(
             let Some(id) = session_id(&payload) else {
                 return;
             };
-            let session = registry.lock().unwrap().get(&id).map(Arc::clone);
+            let session = lookup(&registry, id);
             let ok = session.is_some_and(|session| {
                 let s = session.lock().unwrap();
                 s.pty
@@ -704,7 +724,7 @@ fn handle_connection(
             let Some(id) = session_id(&payload) else {
                 return;
             };
-            let session = registry.lock().unwrap().get(&id).map(Arc::clone);
+            let session = lookup(&registry, id);
             match session {
                 Some(session) => {
                     let s = session.lock().unwrap();
@@ -742,14 +762,8 @@ fn handle_connection(
                 return;
             };
             let name = String::from_utf8_lossy(&payload[8..]).trim().to_string();
-            // LIST_INFO와 같이 레지스트리 잠금을 먼저 풀고 세션을 잠근다 — 둘을
-            // 겹쳐 쥐면 세션 정리 경로와 순서가 엇갈려 교착할 수 있다.
-            let sessions: Vec<(u64, Arc<Mutex<DaemonSession>>)> = registry
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(id, s)| (*id, Arc::clone(s)))
-                .collect();
+            // LIST_INFO와 같이 레지스트리 잠금을 먼저 풀고 세션을 잠근다.
+            let sessions = snapshot(&registry);
             let taken = !name.is_empty()
                 && sessions
                     .iter()
@@ -770,7 +784,7 @@ fn handle_connection(
             let Some(id) = session_id(&payload) else {
                 return;
             };
-            let session = registry.lock().unwrap().get(&id).map(Arc::clone);
+            let session = lookup(&registry, id);
             let delivered = session.is_some_and(|s| s.lock().unwrap().notify(Chunk::Focus));
             let _ = write_frame(&mut stream, OK, &[delivered as u8]);
         }
@@ -778,7 +792,7 @@ fn handle_connection(
             let Some(id) = session_id(&payload) else {
                 return;
             };
-            let session = registry.lock().unwrap().get(&id).map(Arc::clone);
+            let session = lookup(&registry, id);
             let ok = session.is_some_and(|session| {
                 session.lock().unwrap().hangup();
                 true
@@ -806,9 +820,9 @@ fn spawn_session(
     id: u64,
     registry: Registry,
     cwd: Option<PathBuf>,
-) -> io::Result<Arc<Mutex<DaemonSession>>> {
+) -> io::Result<SharedSession> {
     let mut options = tty::Options {
-        working_directory: cwd.or_else(|| std::env::var("HOME").ok().map(PathBuf::from)),
+        working_directory: cwd.or_else(|| paths::home().map(PathBuf::from)),
         ..Default::default()
     };
     options
@@ -884,7 +898,7 @@ fn spawn_session(
 
 /// 한 클라이언트 연결을 세션 구독자로 서비스한다.
 /// 출력 스레드(세션→소켓) + 입력 루프(소켓→PTY)로 구성.
-fn serve_subscriber(stream: UnixStream, id: u64, session: Arc<Mutex<DaemonSession>>) {
+fn serve_subscriber(stream: UnixStream, id: u64, session: SharedSession) {
     let (tx, rx) = mpsc::channel::<Chunk>();
 
     // 구독 등록: 락을 잡은 채 리플레이 전송 + 구독자 추가 → 라이브 바이트 유실 방지
@@ -943,9 +957,7 @@ fn serve_subscriber(stream: UnixStream, id: u64, session: Arc<Mutex<DaemonSessio
             }
             Ok((RESIZE, payload)) => {
                 if let Some(ws) = decode_size(&payload) {
-                    let mut s = session.lock().unwrap();
-                    s.pty.on_resize(ws);
-                    s.size = ws;
+                    session.lock().unwrap().resize(ws);
                 }
             }
             Ok((KILL, _)) => {
@@ -982,8 +994,7 @@ fn trim_replay(replay: &mut Vec<u8>) {
 /// (path_helper)을 건너뛰어 PATH가 조용히 달라진다. 사용자가 직접 한 줄
 /// 추가하는 쪽이 정직하다 (docs/features.md 참고).
 fn install_shell_integration() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let dir = PathBuf::from(home).join(".cache/eden/shell");
+    let dir = paths::cache_path("shell")?;
     std::fs::create_dir_all(&dir).ok()?;
     std::fs::write(dir.join(".zshenv"), include_str!("../shell/zshenv")).ok()?;
     std::fs::write(

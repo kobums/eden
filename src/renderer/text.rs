@@ -235,16 +235,7 @@ impl Renderer {
                 break;
             }
             if let Some(glyph) = self.glyph_sized(ch, size) {
-                out.push(TextInstance {
-                    rect: [
-                        cx + glyph.offset[0],
-                        y + glyph.offset[1],
-                        glyph.size[0],
-                        glyph.size[1],
-                    ],
-                    uv: glyph.uv,
-                    color: [color[0], color[1], color[2], 1.0],
-                });
+                out.push(TextInstance::glyph(&glyph, cx, y, color));
             }
             cx += advance;
         }

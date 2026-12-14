@@ -1,7 +1,7 @@
 //! UI 크롬: 탭 바, 하단 상태바, AI 입력 바, 커맨드 팔레트 오버레이.
 
 use super::text::FontSize;
-use super::{BgInstance, HintBadge, Renderer, TabLabel, TabStatus, TextInstance};
+use super::{BgInstance, HintBadge, Renderer, TabLabel, TabStatus, TextInstance, fill};
 
 /// AI 입력 바 배경색.
 const AI_BAR_BG: [f32; 3] = [0.1, 0.14, 0.24];
@@ -17,14 +17,6 @@ const HINT_FG: [f32; 3] = [0.08, 0.08, 0.1];
 const HINT_TYPED_FG: [f32; 3] = [0.55, 0.47, 0.15];
 /// 여러 줄 패널(AI 설명)의 본문 최대 줄 수. 넘치면 뒤쪽(최신)을 보여준다.
 const PANEL_MAX_ROWS: usize = 18;
-
-/// 단색 사각형 하나를 넣는 헬퍼 (크롬은 전부 불투명).
-fn fill(out: &mut Vec<BgInstance>, rect: [f32; 4], color: [f32; 3]) {
-    out.push(BgInstance {
-        rect,
-        color: [color[0], color[1], color[2], 1.0],
-    });
-}
 
 impl Renderer {
     /// 탭 바 높이 (물리 픽셀). iTerm2처럼 컴팩트하게 UI 폰트 기준.
@@ -181,24 +173,7 @@ impl Renderer {
         bg_instances: &mut Vec<BgInstance>,
         text_instances: &mut Vec<TextInstance>,
     ) -> (f64, f64) {
-        let theme = self.theme;
-        let bar_h = self.tab_bar_height();
-        let width = self.config.width as f32;
-        let y = self.config.height as f32 - bar_h;
-        fill(bg_instances, [0.0, y, width, bar_h], AI_BAR_BG);
-
-        let label_y = y + (bar_h - self.cell_height) / 2.0;
-        let pad = self.cell_width;
-        let end_x = self.draw_text(
-            line,
-            pad,
-            label_y,
-            width - pad,
-            theme.fg,
-            FontSize::Term,
-            text_instances,
-        );
-        (end_x as f64, (y + bar_h) as f64)
+        self.draw_input_bar(line, "", AI_BAR_BG, bg_instances, text_instances)
     }
 
     /// 화면 하단의 검색 바. AI 바와 같은 자리를 쓰되 색으로 구분한다.
@@ -212,11 +187,24 @@ impl Renderer {
         bg_instances: &mut Vec<BgInstance>,
         text_instances: &mut Vec<TextInstance>,
     ) -> (f64, f64) {
+        self.draw_input_bar(line, status, SEARCH_BAR_BG, bg_instances, text_instances)
+    }
+
+    /// 화면 하단 입력 바 — 왼쪽에 입력 줄, 오른쪽에 `status`(비어 있으면 없음).
+    /// 입력 끝 좌표(IME 후보창 자리)를 돌려준다.
+    fn draw_input_bar(
+        &mut self,
+        line: &str,
+        status: &str,
+        background: [f32; 3],
+        bg_instances: &mut Vec<BgInstance>,
+        text_instances: &mut Vec<TextInstance>,
+    ) -> (f64, f64) {
         let theme = self.theme;
         let bar_h = self.tab_bar_height();
         let width = self.config.width as f32;
         let y = self.config.height as f32 - bar_h;
-        fill(bg_instances, [0.0, y, width, bar_h], SEARCH_BAR_BG);
+        fill(bg_instances, [0.0, y, width, bar_h], background);
 
         let label_y = y + (bar_h - self.cell_height) / 2.0;
         let pad = self.cell_width;

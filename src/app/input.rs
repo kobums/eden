@@ -92,8 +92,8 @@ impl App {
         let state = self.state.as_ref().unwrap();
         let pane = state.focused_pane();
         // 모드는 매 키마다 읽는다 — 대체 스크린 진입/이탈 시 kitty 모드가
-        // 갈리므로 캐시하면 즉시 어긋난다. (문장 끝에서 락이 풀린다.)
-        let mode = *pane.session.term.lock().mode();
+        // 갈리므로 캐시하면 즉시 어긋난다.
+        let mode = pane.session.mode();
         let input = kitty_key::KeyInput::from_winit(event);
         let bytes = match kitty_key::encode(&input, mods, mode) {
             kitty_key::Encoded::Bytes(bytes) => Some(bytes),
@@ -130,7 +130,7 @@ impl App {
                 }
             }
         }
-        self.state.as_ref().unwrap().window.request_redraw();
+        self.request_redraw();
         true
     }
 

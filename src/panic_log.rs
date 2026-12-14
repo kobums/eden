@@ -34,8 +34,7 @@ pub fn install(role: &'static str) {
 }
 
 fn log_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join(".cache/eden/panic.log"))
+    crate::paths::cache_path("panic.log")
 }
 
 /// 한 건의 기록. 순수 함수라 테스트에서 형식을 고정한다.

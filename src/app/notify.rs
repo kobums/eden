@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::index::Line;
 
 use super::App;
 
@@ -136,7 +136,6 @@ fn prompt_line(session: &crate::session::Session) -> Option<String> {
     let text = {
         let term = session.term.lock();
         let history = term.grid().history_size() as i64;
-        let cols = term.grid().columns();
         let screen = Dimensions::screen_lines(term.grid()) as i64;
         let start_line = start_abs - history;
         let end_line = end_abs - history;
@@ -144,9 +143,7 @@ fn prompt_line(session: &crate::session::Session) -> Option<String> {
         if start_line < -history || end_line >= screen {
             return None;
         }
-        let start = Point::new(Line(start_line as i32), Column(0));
-        let end = Point::new(Line(end_line as i32), Column(cols - 1));
-        term.bounds_to_string(start, end)
+        crate::session::lines_text(&term, Line(start_line as i32), Line(end_line as i32))
     };
     // 알림 한 줄에 들어가도록 개행·연속 공백을 접고 길이를 자른다.
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -175,11 +172,7 @@ impl App {
         exit: Option<i32>,
     ) {
         let Some(state) = &mut self.state else { return };
-        let Some(tab_index) = state
-            .tabs
-            .iter()
-            .position(|t| t.root.pane(pane_id).is_some())
-        else {
+        let Some(tab_index) = state.tab_index_of(pane_id) else {
             return; // 페인이 이미 닫혔다
         };
         // 보고 있지 않을 때 끝났으면 탭 바에 점을 남긴다. 알림과 달리 임계
@@ -211,11 +204,7 @@ impl App {
     /// OSC 9/777 알림 (reader 스레드가 보낸 이벤트).
     pub(super) fn on_osc_notify(&mut self, pane_id: usize, title: Option<String>, body: String) {
         let Some(state) = &self.state else { return };
-        let Some(tab_index) = state
-            .tabs
-            .iter()
-            .position(|t| t.root.pane(pane_id).is_some())
-        else {
+        let Some(tab_index) = state.tab_index_of(pane_id) else {
             return;
         };
         if !should_notify_osc(

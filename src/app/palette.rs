@@ -138,12 +138,12 @@ impl App {
             Action::PrevTab => self.cycle_tab(-1),
             Action::AiGenerate => {
                 self.ai = AiState::Input(String::new());
-                self.state.as_ref().unwrap().window.request_redraw();
+                self.request_redraw();
             }
             Action::Search => self.toggle_search(),
             Action::Palette => {
                 self.palette = Some(Palette::new(PaletteKind::Actions));
-                self.state.as_ref().unwrap().window.request_redraw();
+                self.request_redraw();
             }
             Action::CommandHistory => self.open_command_history(),
             Action::AiExplain => self.explain_last_failure(),
@@ -231,7 +231,7 @@ impl App {
                 }
             }
         }
-        self.state.as_ref().unwrap().window.request_redraw();
+        self.request_redraw();
         true
     }
 
