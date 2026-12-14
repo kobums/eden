@@ -48,6 +48,7 @@ Term은 GUI 쪽에 남기 때문에 선택·스크롤·블록·AI 등 모든 기
 | `mux.rs` | mux 데몬 + 클라이언트 + 프레임 프로토콜 (세션 지속성, 세션별 셸 상태) |
 | `layout.rs` | 페인 이진 분할 트리 (분할/제거/배치 계산·줌) |
 | `config.rs` | 설정 파일 파서 (`key = value`) |
+| `paths.rs` | 홈 기준 파일 위치 (`~/.config/eden/config`, `~/.cache/eden/…`)와 `~` 축약·확장 |
 | `ai.rs` | 자연어 → 셸 명령 생성 (Anthropic BYOK / 로컬 Ollama) |
 
 `app/`과 `renderer/`는 관심사별 하위 모듈로 나뉜다. 각 하위 모듈은 같은 타입

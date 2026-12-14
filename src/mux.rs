@@ -21,6 +21,7 @@ use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::tty;
 
 use crate::osc::ShellState;
+use crate::paths;
 
 // --- 프레임 태그 ---
 // 클라이언트 → 데몬
@@ -60,8 +61,7 @@ pub const RENAME_TAKEN: u8 = 2;
 
 /// mux 제어 소켓 경로.
 pub fn socket_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    socket_path_for(&home)
+    socket_path_for(&paths::home_or_tmp())
 }
 
 /// `sockaddr_un.sun_path`에 담을 수 있는 최대 경로 길이 (macOS 104바이트,
@@ -75,7 +75,7 @@ const SUN_PATH_MAX: usize = 103;
 /// 데몬과 클라이언트가 같은 규칙으로 계산하므로 항상 서로를 찾고, HOME 해시가
 /// 붙어 있어 서로 다른 HOME(=다른 데몬)의 격리도 유지된다.
 fn socket_path_for(home: &str) -> PathBuf {
-    let path = PathBuf::from(home).join(".cache/eden/mux/control.sock");
+    let path = paths::cache_path_in(home, "mux/control.sock");
     if path.as_os_str().len() <= SUN_PATH_MAX {
         return path;
     }
@@ -808,7 +808,7 @@ fn spawn_session(
     cwd: Option<PathBuf>,
 ) -> io::Result<Arc<Mutex<DaemonSession>>> {
     let mut options = tty::Options {
-        working_directory: cwd.or_else(|| std::env::var("HOME").ok().map(PathBuf::from)),
+        working_directory: cwd.or_else(|| paths::home().map(PathBuf::from)),
         ..Default::default()
     };
     options
@@ -982,8 +982,7 @@ fn trim_replay(replay: &mut Vec<u8>) {
 /// (path_helper)을 건너뛰어 PATH가 조용히 달라진다. 사용자가 직접 한 줄
 /// 추가하는 쪽이 정직하다 (docs/features.md 참고).
 fn install_shell_integration() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    let dir = PathBuf::from(home).join(".cache/eden/shell");
+    let dir = paths::cache_path("shell")?;
     std::fs::create_dir_all(&dir).ok()?;
     std::fs::write(dir.join(".zshenv"), include_str!("../shell/zshenv")).ok()?;
     std::fs::write(

@@ -3,7 +3,7 @@
 //! 설정 없이도 기본값으로 완결된 경험을 준다는 원칙에 따라, 파일이 없으면
 //! 전부 기본값을 쓴다. 알 수 없는 키/잘못된 값은 조용히 무시하고 기본값 유지.
 
-use std::path::PathBuf;
+use crate::paths;
 
 /// 커서 모양 (iTerm2의 Cursor Type과 대응: box/vertical bar/underline).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -146,7 +146,7 @@ impl Config {
     /// 시스템 외양에 맞춰 설정 파일을 읽는다. `theme-light`/`theme-dark` 줄은
     /// 해당 외양일 때만 적용된다 (라이트/다크 자동 전환).
     pub fn load_for(appearance: Appearance) -> Self {
-        let Some(path) = config_path() else {
+        let Some(path) = paths::config_path() else {
             return Config::default();
         };
         let Ok(text) = std::fs::read_to_string(&path) else {
@@ -382,12 +382,10 @@ const GUEZWHOZ: Preset = Preset {
 /// 설정 파일의 마지막 수정 시각. 파일이 없으면 None — 핫 리로드는 이 값이
 /// 바뀌는 것(생성·수정·삭제 모두)을 보고 다시 읽는다.
 pub fn modified() -> Option<std::time::SystemTime> {
-    std::fs::metadata(config_path()?).ok()?.modified().ok()
-}
-
-fn config_path() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    Some(PathBuf::from(home).join(".config/eden/config"))
+    std::fs::metadata(paths::config_path()?)
+        .ok()?
+        .modified()
+        .ok()
 }
 
 /// `#rrggbb` 또는 `rrggbb`를 [0,1] RGB로 파싱한다.

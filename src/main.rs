@@ -18,6 +18,7 @@ mod layout;
 mod mux;
 mod osc;
 mod panic_log;
+mod paths;
 mod renderer;
 mod session;
 

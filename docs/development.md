@@ -41,6 +41,7 @@ src/
   cli.rs        `eden list / new / send / wait / capture / kill` 서브커맨드
   layout.rs     페인 이진 분할 트리 (분할 비율·구분선·줌)
   config.rs     설정 파서
+  paths.rs      홈 기준 파일 위치 (설정·캐시 경로, `~` 축약·확장)
   ai.rs         자연어 → 셸 명령 (Anthropic BYOK / Ollama)
 shell/
   integration.zsh   OSC 133 + OSC 7 셸 통합 (zsh, 자동 주입)

@@ -19,6 +19,7 @@ use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Processor;
 
 use crate::mux::{self, SessionInfo};
+use crate::paths;
 
 /// 종료 코드. `wait`가 명령의 종료 코드를 그대로 돌려주므로 나머지는
 /// 셸 관례에서 흔히 쓰지 않는 값으로 골랐다.
@@ -140,7 +141,7 @@ fn cmd_list(args: &[String]) -> i32 {
         Ok(v) => v,
         Err(e) => return fail(e),
     };
-    let home = std::env::var("HOME").unwrap_or_default();
+    let home = paths::home().unwrap_or_default();
     let out = if json {
         to_json(&infos)
     } else {
@@ -172,7 +173,7 @@ pub(crate) fn format_table(infos: &[SessionInfo], home: &str) -> String {
                 if i.running { "running" } else { "idle" }.to_string(),
                 i.last_exit.map_or("-".to_string(), |e| e.to_string()),
                 format!("{}x{}", i.cols, i.lines),
-                abbreviate_home(&i.cwd, home),
+                paths::abbreviate_home(&i.cwd, home),
                 i.command.clone(),
             ]);
             row
@@ -207,18 +208,6 @@ pub(crate) fn format_table(infos: &[SessionInfo], home: &str) -> String {
         line(&cells, &mut out);
     }
     out
-}
-
-/// `/Users/me/x` → `~/x`. 홈 자체는 `~`.
-fn abbreviate_home(path: &str, home: &str) -> String {
-    if home.is_empty() {
-        return path.to_string();
-    }
-    match path.strip_prefix(home) {
-        Some("") => "~".to_string(),
-        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
-        _ => path.to_string(),
-    }
 }
 
 /// 기계용 JSON 배열. serde_json은 이미 의존성에 있다.
@@ -794,14 +783,6 @@ mod tests {
     #[test]
     fn empty_list_says_so() {
         assert_eq!(format_table(&[], "/Users/me"), "세션 없음\n");
-    }
-
-    #[test]
-    fn home_abbreviation_only_matches_path_boundary() {
-        assert_eq!(abbreviate_home("/Users/me", "/Users/me"), "~");
-        assert_eq!(abbreviate_home("/Users/me/x", "/Users/me"), "~/x");
-        assert_eq!(abbreviate_home("/Users/meow", "/Users/me"), "/Users/meow");
-        assert_eq!(abbreviate_home("/tmp", ""), "/tmp");
     }
 
     #[test]

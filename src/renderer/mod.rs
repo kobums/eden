@@ -22,6 +22,7 @@ use winit::window::Window;
 use crate::app::search::AbsMatch;
 use crate::fold::Fold;
 use crate::layout::Rect;
+use crate::paths::expand_home;
 use crate::session::{Block, EventProxy};
 use color::Theme;
 use style::FontStyle;
@@ -120,14 +121,6 @@ const FALLBACK_FONTS: &[&str] = &[
     "/System/Library/Fonts/AppleSDGothicNeo.ttc",
     "/System/Library/Fonts/Apple Symbols.ttf",
 ];
-
-/// 경로 맨 앞의 `~/`를 홈 디렉터리로 푼다.
-fn expand_home(path: &str) -> String {
-    match (path.strip_prefix("~/"), std::env::var("HOME")) {
-        (Some(rest), Ok(home)) => format!("{home}/{rest}"),
-        _ => path.to_string(),
-    }
-}
 
 /// 주 폰트와 같은 패밀리의 변형을 읽는다 — `[굵게, 기울임, 굵은 기울임]`.
 /// Menlo는 한 `.ttc`에 네 스타일이 들어 있고, 나머지는 파일 이름으로 찾는다.

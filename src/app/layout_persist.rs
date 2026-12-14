@@ -40,8 +40,7 @@ impl PaneId for u64 {
 
 /// 저장 파일 경로 (mux 소켓과 같은 캐시 디렉터리).
 fn layout_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".cache/eden/layout.json")
+    crate::paths::cache_path_in(&crate::paths::home_or_tmp(), "layout.json")
 }
 
 /// 레이아웃 JSON을 파일에 쓴다. 실패는 조용히 무시한다 — 저장이 안 되면
