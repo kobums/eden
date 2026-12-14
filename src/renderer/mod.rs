@@ -26,7 +26,7 @@ use crate::paths::expand_home;
 use crate::session::{Block, EventProxy};
 use color::Theme;
 use style::FontStyle;
-use text::Atlas;
+use text::{Atlas, Glyph};
 
 /// 한 프레임을 그리는 데 필요한 전부.
 ///
@@ -171,6 +171,127 @@ struct TextInstance {
     color: [f32; 4],
 }
 
+impl TextInstance {
+    /// 글리프 하나를 셀 원점 `(x, y)`에 불투명 색으로 놓는다.
+    fn glyph(glyph: &Glyph, x: f32, y: f32, color: [f32; 3]) -> Self {
+        Self {
+            rect: [
+                x + glyph.offset[0],
+                y + glyph.offset[1],
+                glyph.size[0],
+                glyph.size[1],
+            ],
+            uv: glyph.uv,
+            color: [color[0], color[1], color[2], 1.0],
+        }
+    }
+}
+
+/// 불투명 단색 사각형 하나를 넣는다 (크롬·셀 배경·밑줄·커서 공용).
+fn fill(out: &mut Vec<BgInstance>, rect: [f32; 4], color: [f32; 3]) {
+    out.push(BgInstance {
+        rect,
+        color: [color[0], color[1], color[2], 1.0],
+    });
+}
+
+/// 인스턴스 버퍼의 첫 크기(바이트). 모자라면 `upload_instances`가 키운다.
+const INITIAL_INSTANCE_BYTES: usize = 1024;
+
+fn instance_buffer(device: &wgpu::Device, label: &'static str, size: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size as u64,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+/// 인스턴스마다 사각형 하나(정점 6개)를 그리는 파이프라인. 배경과 글리프는
+/// 셰이더 진입점·인스턴스 레이아웃·바인드 그룹만 다르다.
+fn instanced_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    name: &str,
+    bind_group_layouts: &[Option<&wgpu::BindGroupLayout>],
+    entry_points: (&str, &str),
+    instance_stride: usize,
+    attributes: &[wgpu::VertexAttribute],
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(&format!("{name} pipeline layout")),
+        bind_group_layouts,
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(&format!("{name} pipeline")),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some(entry_points.0),
+            compilation_options: Default::default(),
+            buffers: &[Some(wgpu::VertexBufferLayout {
+                array_stride: instance_stride as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes,
+            })],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry_points.1),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// 폰트 크기에서 파생되는 픽셀 값. 처음 만들 때와 배율·폰트 크기가 바뀔 때
+/// 같은 계산을 쓴다.
+struct Metrics {
+    font_px: f32,
+    ascent: f32,
+    cell_width: f32,
+    cell_height: f32,
+    ui_px: f32,
+    ui_ascent: f32,
+    ui_line_height: f32,
+    ui_advance: f32,
+}
+
+impl Metrics {
+    fn new(font: &fontdue::Font, base_font_size: f32, scale: f32) -> Self {
+        let font_px = base_font_size * scale;
+        let line = font
+            .horizontal_line_metrics(font_px)
+            .expect("폰트 라인 메트릭 없음");
+        // UI 크롬(탭/상태바)용 작은 폰트 — iTerm2 탭 텍스트처럼 본문보다 작게
+        let ui_px = (font_px * UI_FONT_SCALE).round();
+        let ui = font
+            .horizontal_line_metrics(ui_px)
+            .expect("폰트 라인 메트릭 없음");
+        Self {
+            font_px,
+            ascent: line.ascent,
+            cell_width: font.metrics('M', font_px).advance_width.round(),
+            cell_height: (line.ascent - line.descent + line.line_gap).ceil(),
+            ui_px,
+            ui_ascent: ui.ascent,
+            ui_line_height: (ui.ascent - ui.descent + ui.line_gap).ceil(),
+            ui_advance: font.metrics('M', ui_px).advance_width,
+        }
+    }
+}
+
 pub struct Renderer {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -304,23 +425,7 @@ impl Renderer {
                 pua_ok.push(false);
             }
         }
-        let font_px = cfg_font_size * scale;
-        let line_metrics = fonts[0]
-            .horizontal_line_metrics(font_px)
-            .expect("폰트 라인 메트릭 없음");
-        let ascent = line_metrics.ascent;
-        let cell_height =
-            (line_metrics.ascent - line_metrics.descent + line_metrics.line_gap).ceil();
-        let cell_width = fonts[0].metrics('M', font_px).advance_width.round();
-
-        // UI 크롬(탭/상태바)용 작은 폰트 — iTerm2 탭 텍스트처럼 본문보다 작게
-        let ui_px = (font_px * UI_FONT_SCALE).round();
-        let ui_metrics = fonts[0]
-            .horizontal_line_metrics(ui_px)
-            .expect("폰트 라인 메트릭 없음");
-        let ui_ascent = ui_metrics.ascent;
-        let ui_line_height = (ui_metrics.ascent - ui_metrics.descent + ui_metrics.line_gap).ceil();
-        let ui_advance = fonts[0].metrics('M', ui_px).advance_width;
+        let metrics = Metrics::new(&fonts[0], cfg_font_size, scale);
 
         let atlas = Atlas::new(&device);
 
@@ -400,91 +505,29 @@ impl Renderer {
             ],
         });
 
-        let bg_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("bg pipeline layout"),
-            bind_group_layouts: &[Some(&globals_layout)],
-            immediate_size: 0,
-        });
-        let text_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("text pipeline layout"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&atlas_layout)],
-            immediate_size: 0,
-        });
+        let bg_pipeline = instanced_pipeline(
+            &device,
+            &shader,
+            "bg",
+            &[Some(&globals_layout)],
+            ("vs_bg", "fs_bg"),
+            std::mem::size_of::<BgInstance>(),
+            &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+            format,
+        );
+        let text_pipeline = instanced_pipeline(
+            &device,
+            &shader,
+            "text",
+            &[Some(&globals_layout), Some(&atlas_layout)],
+            ("vs_text", "fs_text"),
+            std::mem::size_of::<TextInstance>(),
+            &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4],
+            format,
+        );
 
-        let blend = wgpu::BlendState::ALPHA_BLENDING;
-        let bg_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("bg pipeline"),
-            layout: Some(&bg_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_bg"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<BgInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_bg"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        let text_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("text pipeline"),
-            layout: Some(&text_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_text"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<TextInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x4, 1 => Float32x4, 2 => Float32x4
-                    ],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_text"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(blend),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let bg_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("bg instances"),
-            size: 1024,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let text_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("text instances"),
-            size: 1024,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let bg_buffer = instance_buffer(&device, "bg instances", INITIAL_INSTANCE_BYTES);
+        let text_buffer = instance_buffer(&device, "text instances", INITIAL_INSTANCE_BYTES);
 
         Self {
             surface,
@@ -497,24 +540,24 @@ impl Renderer {
             globals_bind_group,
             atlas_bind_group,
             bg_buffer,
-            bg_capacity: 1024,
+            bg_capacity: INITIAL_INSTANCE_BYTES,
             text_buffer,
-            text_capacity: 1024,
+            text_capacity: INITIAL_INSTANCE_BYTES,
             atlas,
             fonts,
             styled_fonts,
             pua_ok,
             base_font_size: cfg_font_size,
             scale,
-            font_px,
-            ascent,
-            ui_px,
-            ui_ascent,
-            ui_advance,
-            ui_line_height,
+            font_px: metrics.font_px,
+            ascent: metrics.ascent,
+            ui_px: metrics.ui_px,
+            ui_ascent: metrics.ui_ascent,
+            ui_advance: metrics.ui_advance,
+            ui_line_height: metrics.ui_line_height,
             theme,
-            cell_width,
-            cell_height,
+            cell_width: metrics.cell_width,
+            cell_height: metrics.cell_height,
         }
     }
 
@@ -561,23 +604,15 @@ impl Renderer {
 
     /// `base_font_size × scale`로 폰트 픽셀 크기와 셀 메트릭을 재계산한다.
     fn rebuild_metrics(&mut self) {
-        let font_px = self.base_font_size * self.scale;
-        self.font_px = font_px;
-        let line_metrics = self.fonts[0]
-            .horizontal_line_metrics(font_px)
-            .expect("폰트 라인 메트릭 없음");
-        self.ascent = line_metrics.ascent;
-        self.cell_height =
-            (line_metrics.ascent - line_metrics.descent + line_metrics.line_gap).ceil();
-        self.cell_width = self.fonts[0].metrics('M', font_px).advance_width.round();
-
-        self.ui_px = (font_px * UI_FONT_SCALE).round();
-        let ui_metrics = self.fonts[0]
-            .horizontal_line_metrics(self.ui_px)
-            .expect("폰트 라인 메트릭 없음");
-        self.ui_ascent = ui_metrics.ascent;
-        self.ui_line_height = (ui_metrics.ascent - ui_metrics.descent + ui_metrics.line_gap).ceil();
-        self.ui_advance = self.fonts[0].metrics('M', self.ui_px).advance_width;
+        let m = Metrics::new(&self.fonts[0], self.base_font_size, self.scale);
+        self.font_px = m.font_px;
+        self.ascent = m.ascent;
+        self.cell_width = m.cell_width;
+        self.cell_height = m.cell_height;
+        self.ui_px = m.ui_px;
+        self.ui_ascent = m.ui_ascent;
+        self.ui_line_height = m.ui_line_height;
+        self.ui_advance = m.ui_advance;
 
         // 기존 글리프는 이전 크기로 래스터라이즈됐으므로 캐시를 비워
         // 다음 프레임부터 새 크기로 다시 올린다.
@@ -663,12 +698,7 @@ impl Renderer {
     ) {
         if bytes.len() > *capacity {
             *capacity = bytes.len().next_power_of_two();
-            *buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: *capacity as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            *buffer = instance_buffer(device, label, *capacity);
         }
         if !bytes.is_empty() {
             queue.write_buffer(buffer, 0, bytes);

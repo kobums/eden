@@ -7,7 +7,7 @@ use alacritty_terminal::term::cell::Flags;
 use super::color::{ansi_to_rgb, mix};
 use super::style::{self, DecorationCell, FontStyle};
 use super::text::FontSize;
-use super::{BgInstance, PADDING, PaneView, Renderer, TextInstance};
+use super::{BgInstance, PADDING, PaneView, Renderer, TextInstance, fill};
 use crate::fold::{Fold, ViewRow};
 
 /// SGR 2(흐리게) 글자를 배경 쪽으로 옮기는 비율.
@@ -158,10 +158,11 @@ impl Renderer {
                     1.0
                 };
                 if block_cursor || selected || matched.is_some() || bg != theme.bg {
-                    bg_instances.push(BgInstance {
-                        rect: [x, y, self.cell_width * width_cells, self.cell_height],
-                        color: [bg[0], bg[1], bg[2], 1.0],
-                    });
+                    fill(
+                        bg_instances,
+                        [x, y, self.cell_width * width_cells, self.cell_height],
+                        bg,
+                    );
                 }
 
                 // 밑줄·취소선. 공백에도 그어야 하므로 글리프보다 먼저 처리한다.
@@ -182,12 +183,7 @@ impl Renderer {
                         ascent: self.ascent,
                         scale: self.scale,
                     };
-                    style::decoration_rects(flags, area, |rect| {
-                        bg_instances.push(BgInstance {
-                            rect,
-                            color: [line[0], line[1], line[2], 1.0],
-                        });
-                    });
+                    style::decoration_rects(flags, area, |rect| fill(bg_instances, rect, line));
                 }
 
                 // 하이퍼링크(OSC 8 또는 평문 URL): 밑줄로 클릭 가능함을 표시.
@@ -196,15 +192,16 @@ impl Renderer {
                 if !has_underline
                     && (cell.hyperlink().is_some() || urls.iter().any(|m| m.contains(&point)))
                 {
-                    bg_instances.push(BgInstance {
-                        rect: [
+                    fill(
+                        bg_instances,
+                        [
                             x,
                             y + self.cell_height - 2.0,
                             self.cell_width * width_cells,
                             1.5,
                         ],
-                        color: [fg[0], fg[1], fg[2], 1.0],
-                    });
+                        fg,
+                    );
                 }
 
                 let c = cell.c;
@@ -215,16 +212,7 @@ impl Renderer {
                 // 대신, FairMutex 잠금 중 atlas 업로드를 허용한다 (queue.write_texture는
                 // 즉시 반환되므로 잠금 시간에 미치는 영향은 작다).
                 if let Some(glyph) = self.glyph_styled(c, FontStyle::from_flags(flags)) {
-                    text_instances.push(TextInstance {
-                        rect: [
-                            x + glyph.offset[0],
-                            y + glyph.offset[1],
-                            glyph.size[0],
-                            glyph.size[1],
-                        ],
-                        uv: glyph.uv,
-                        color: [fg[0], fg[1], fg[2], 1.0],
-                    });
+                    text_instances.push(TextInstance::glyph(&glyph, x, y, fg));
                 }
             }
         }
@@ -247,7 +235,6 @@ impl Renderer {
     /// 블록의 절대 줄 범위를 화면 행으로 바꿀 때 `rows`를 쓴다 — 접힌 블록은
     /// 프롬프트·명령 줄과 placeholder 행 하나만 차지한다. `cursor_abs`는
     /// 아직 끝나지 않은 블록의 끝이다.
-    #[allow(clippy::too_many_arguments)]
     fn draw_block_gutter(
         &self,
         blocks: &[crate::session::Block],
@@ -301,15 +288,16 @@ impl Renderer {
                 (_, Some(_)) => self.theme.block_fail,
                 _ => self.theme.block_ok,
             };
-            bg_instances.push(BgInstance {
-                rect: [
+            fill(
+                bg_instances,
+                [
                     rect.x + 1.0,
                     origin_y + first as f32 * self.cell_height,
                     PADDING - 2.0,
                     (last - first + 1) as f32 * self.cell_height,
                 ],
-                color: [color[0], color[1], color[2], 1.0],
-            });
+                color,
+            );
         }
     }
 
@@ -325,10 +313,11 @@ impl Renderer {
     ) {
         let theme = self.theme;
         let band = mix(theme.bg, theme.fg, 0.08);
-        bg_instances.push(BgInstance {
-            rect: [origin_x, y, rect.w - PADDING * 2.0, self.cell_height],
-            color: [band[0], band[1], band[2], 1.0],
-        });
+        fill(
+            bg_instances,
+            [origin_x, y, rect.w - PADDING * 2.0, self.cell_height],
+            band,
+        );
         let label = fold_label(fold.hidden());
         let dim = mix(theme.fg, theme.bg, 0.35);
         self.draw_text(
@@ -345,7 +334,6 @@ impl Renderer {
     /// 설정된 모양의 커서. 블록은 셀 반전으로 이미 그려졌으므로 여기선 건너뛴다.
     fn draw_cursor(&self, cursor_x: f32, cursor_y: f32, bg_instances: &mut Vec<BgInstance>) {
         use crate::config::CursorStyle;
-        let c = self.theme.cursor;
         let rect = match self.theme.cursor_style {
             CursorStyle::Bar => [cursor_x, cursor_y, 2.0, self.cell_height],
             CursorStyle::Underline => [
@@ -356,10 +344,7 @@ impl Renderer {
             ],
             CursorStyle::Block => return,
         };
-        bg_instances.push(BgInstance {
-            rect,
-            color: [c[0], c[1], c[2], 1.0],
-        });
+        fill(bg_instances, rect, self.theme.cursor);
     }
 
     /// IME 조합 중 문자열을 커서 위치에 반전색으로 오버레이한다.
@@ -375,21 +360,9 @@ impl Renderer {
         let mut x = cursor_x;
         for ch in text.chars() {
             let w = self.char_advance(ch, FontSize::Term);
-            bg_instances.push(BgInstance {
-                rect: [x, cursor_y, w, self.cell_height],
-                color: [theme.fg[0], theme.fg[1], theme.fg[2], 1.0],
-            });
+            fill(bg_instances, [x, cursor_y, w, self.cell_height], theme.fg);
             if let Some(glyph) = self.glyph(ch) {
-                text_instances.push(TextInstance {
-                    rect: [
-                        x + glyph.offset[0],
-                        cursor_y + glyph.offset[1],
-                        glyph.size[0],
-                        glyph.size[1],
-                    ],
-                    uv: glyph.uv,
-                    color: [theme.bg[0], theme.bg[1], theme.bg[2], 1.0],
-                });
+                text_instances.push(TextInstance::glyph(&glyph, x, cursor_y, theme.bg));
             }
             x += w;
         }
