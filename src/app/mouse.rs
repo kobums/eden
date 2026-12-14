@@ -18,7 +18,7 @@ use super::{App, State};
 use crate::fold::ViewRow;
 use crate::layout::{Divider, Pane, Rect, SplitDir};
 use crate::renderer::PADDING;
-use crate::session::block_containing;
+use crate::session::{block_containing, cursor_abs};
 
 /// 더블/트리플 클릭 판정 간격.
 const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(400);
@@ -153,11 +153,7 @@ impl App {
     /// 유일한 수단이므로 Shift가 눌려 있으면 리포팅하지 않는다.
     /// Cmd는 하이퍼링크·블록 선택에 이미 쓰이므로 마찬가지로 제외한다.
     fn should_report(&self, pane: &Pane) -> Option<TermMode> {
-        // 모드만 복사하고 락은 즉시 놓는다 — 리더 스레드가 같은 락을 다툰다.
-        let mode = {
-            let term = pane.session.term.lock();
-            *term.mode()
-        };
+        let mode = pane.session.mode();
         mouse_report::reporting_enabled(mode, self.modifiers.state()).then_some(mode)
     }
 
@@ -312,10 +308,7 @@ impl App {
                 // 선택을 시작하지 않는다.
                 if hit.gutter || hit.fold.is_some() {
                     let blocks = pane.session.blocks();
-                    let cursor_abs = {
-                        let term = pane.session.term.lock();
-                        term.grid().history_size() as i64 + term.grid().cursor.point.line.0 as i64
-                    };
+                    let cursor_abs = cursor_abs(&pane.session.term.lock());
                     if let Some(block) = block_containing(&blocks, hit.abs, cursor_abs) {
                         pane.session.toggle_fold(block);
                         state.window.request_redraw();
@@ -403,10 +396,7 @@ impl App {
             return;
         }
 
-        let mode = {
-            let term = pane.session.term.lock();
-            *term.mode()
-        };
+        let mode = pane.session.mode();
 
         // 2) 대체 스크린(less, vim 등)에는 히스토리가 없으므로 화살표로 변환한다.
         //    ALTERNATE_SCROLL이 꺼져 있으면 앱이 이 변환을 원치 않는다는 뜻이다.
@@ -477,7 +467,7 @@ impl App {
         let mut term = pane.session.term.lock();
         let history = term.grid().history_size() as i64;
         let cols = term.grid().columns();
-        let cursor_abs = history + term.grid().cursor.point.line.0 as i64;
+        let cursor_abs = cursor_abs(&term);
 
         if let Some(block) = block_containing(&blocks, clicked_abs, cursor_abs) {
             // 선택 범위: 시작(A) ~ D-1 (실행 중이면 현재 커서까지)
@@ -506,10 +496,7 @@ impl App {
             return None;
         }
         let blocks = pane.session.blocks();
-        let cursor_abs = {
-            let term = pane.session.term.lock();
-            term.grid().history_size() as i64 + term.grid().cursor.point.line.0 as i64
-        };
+        let cursor_abs = cursor_abs(&pane.session.term.lock());
         block_containing(&blocks, hit.abs, cursor_abs).cloned()
     }
 }

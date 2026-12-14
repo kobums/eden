@@ -1,10 +1,11 @@
 //! 클립보드: 선택 복사, 붙여넣기, 마지막 명령 출력 복사.
 
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::index::Line;
 use alacritty_terminal::term::TermMode;
 
 use super::App;
+use crate::session::lines_text;
 
 impl App {
     /// 비어 있지 않은 텍스트만 클립보드에 넣는다.
@@ -43,14 +44,9 @@ impl App {
     /// 텍스트를 포커스된 페인에 붙여넣는다 (클립보드·파일 드롭 공용 경로).
     pub(super) fn paste_text(&mut self, text: &str) {
         let Some(state) = &self.state else { return };
-        let pane = state.focused_pane();
-        let bracketed = pane
-            .session
-            .term
-            .lock()
-            .mode()
-            .contains(TermMode::BRACKETED_PASTE);
-        pane.session.write(encode_paste(text, bracketed));
+        let session = &state.focused_pane().session;
+        let bracketed = session.mode().contains(TermMode::BRACKETED_PASTE);
+        session.write(encode_paste(text, bracketed));
     }
 
     /// 명령줄을 포커스된 페인의 입력줄에 넣는다 — **실행하지 않는다**.
@@ -61,12 +57,7 @@ impl App {
     pub(super) fn insert_command(&mut self, cmd: &str) {
         let Some(state) = &self.state else { return };
         let session = &state.focused_pane().session;
-        let bracketed = session
-            .term
-            .lock()
-            .mode()
-            .contains(TermMode::BRACKETED_PASTE);
-        if bracketed {
+        if session.mode().contains(TermMode::BRACKETED_PASTE) {
             self.paste_text(cmd);
         } else {
             session.write(encode_insert(cmd));
@@ -90,10 +81,9 @@ impl App {
         let text = {
             let term = pane.session.term.lock();
             let history = term.grid().history_size() as i64;
-            let cols = term.grid().columns();
-            let start = Point::new(Line((start_abs - history) as i32), Column(0));
-            let end = Point::new(Line((end_abs - history) as i32), Column(cols - 1));
-            term.bounds_to_string(start, end)
+            let start = Line((start_abs - history) as i32);
+            let end = Line((end_abs - history) as i32);
+            lines_text(&term, start, end)
         };
         self.set_clipboard(text);
     }

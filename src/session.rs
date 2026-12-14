@@ -11,8 +11,9 @@ use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
 use winit::event_loop::EventLoopProxy;
 
@@ -127,6 +128,15 @@ impl EventListener for EventProxy {
 pub struct TermSize {
     pub columns: usize,
     pub lines: usize,
+}
+
+impl From<WindowSize> for TermSize {
+    fn from(ws: WindowSize) -> Self {
+        Self {
+            columns: ws.num_cols as usize,
+            lines: ws.num_lines as usize,
+        }
+    }
 }
 
 impl Dimensions for TermSize {
@@ -310,10 +320,7 @@ impl Session {
         read_stream: std::os::unix::net::UnixStream,
         attached: bool,
     ) -> Self {
-        let size = TermSize {
-            columns: window_size.num_cols as usize,
-            lines: window_size.num_lines as usize,
-        };
+        let size = TermSize::from(window_size);
         let term = Term::new(
             term_config(scrollback, kitty_keyboard),
             &size,
@@ -368,10 +375,13 @@ impl Session {
     /// 창 크기 변경을 그리드와 데몬 PTY 양쪽에 반영한다.
     pub fn resize(&self, window_size: WindowSize) {
         self.client.resize(window_size);
-        self.term.lock().resize(TermSize {
-            columns: window_size.num_cols as usize,
-            lines: window_size.num_lines as usize,
-        });
+        self.term.lock().resize(TermSize::from(window_size));
+    }
+
+    /// 현재 터미널 모드의 복사본. 잠금은 곧바로 놓는다 — 읽기 스레드가 같은
+    /// 락을 다투므로 모드만 필요한 곳에서 쥐고 있을 이유가 없다.
+    pub fn mode(&self) -> TermMode {
+        *self.term.lock().mode()
     }
 
     /// 마크 목록에서 블록들을 도출한다.
@@ -804,8 +814,7 @@ fn record_mark(term: &Term<EventProxy>, marks: &Marks, proxy: &EventProxy, paylo
         return;
     };
 
-    let grid = term.grid();
-    let abs_line = grid.history_size() as i64 + grid.cursor.point.line.0 as i64;
+    let abs_line = cursor_abs(term);
     let mut marks = marks.lock().unwrap();
     // 같은 줄에 같은 종류가 중복 기록되는 것(프롬프트 다시 그리기 등)은 무시
     if let Some(last) = marks.last()
@@ -836,6 +845,21 @@ fn record_mark(term: &Term<EventProxy>, marks: &Marks, proxy: &EventProxy, paylo
     if *DEBUG.get_or_init(|| std::env::var_os("EDEN_DEBUG_MARKS").is_some()) {
         eprintln!("[mark] {kind:?} abs_line={abs_line}");
     }
+}
+
+/// 커서가 있는 줄의 절대 줄 번호 (스크롤백 포함).
+pub fn cursor_abs<T>(term: &Term<T>) -> i64 {
+    let grid = term.grid();
+    grid.history_size() as i64 + grid.cursor.point.line.0 as i64
+}
+
+/// 그리드 줄 `start..=end`(음수는 스크롤백)의 텍스트. 줄마다 전체 폭을 읽는다.
+///
+/// 범위가 그리드 밖이면 `bounds_to_string`이 패닉할 수 있으므로 호출자가
+/// 스크롤백·화면 경계 안으로 맞춰 넘긴다.
+pub fn lines_text<T>(term: &Term<T>, start: Line, end: Line) -> String {
+    let last_col = Column(term.grid().columns() - 1);
+    term.bounds_to_string(Point::new(start, Column(0)), Point::new(end, last_col))
 }
 
 /// 마크 목록 → 블록 목록 (시작 줄 오름차순).

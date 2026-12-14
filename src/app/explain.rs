@@ -4,12 +4,12 @@
 //! 원칙을 따른다: 설명 끝의 `FIX:` 명령은 Enter로 **입력줄에 넣기만** 한다.
 
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::index::Line;
 
 use super::App;
 use super::ai_bar::truncate_tail;
 use crate::ai;
-use crate::session::AppEvent;
+use crate::session::{AppEvent, lines_text};
 
 /// 설명에 보낼 출력의 최대 바이트 (뒤쪽 — 에러는 대개 끝에 있다).
 const OUTPUT_MAX_BYTES: usize = 8000;
@@ -79,11 +79,7 @@ impl App {
             if end < start {
                 String::new()
             } else {
-                let text = term.bounds_to_string(
-                    Point::new(Line(start), Column(0)),
-                    Point::new(Line(end), Column(grid.columns() - 1)),
-                );
-                truncate_tail(text, OUTPUT_MAX_BYTES)
+                truncate_tail(lines_text(&term, Line(start), Line(end)), OUTPUT_MAX_BYTES)
             }
         };
 

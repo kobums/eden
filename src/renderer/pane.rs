@@ -56,7 +56,7 @@ impl Renderer {
         let urls = crate::app::links::urls_in_rows(&term, &rows);
         let selection = term.selection.as_ref().and_then(|s| s.to_range(&term));
         let cursor_point = grid.cursor.point;
-        let cursor_abs = history + cursor_point.line.0 as i64;
+        let cursor_abs = crate::session::cursor_abs(&term);
         let cursor_row = rows
             .iter()
             .position(|row| *row == ViewRow::Line(cursor_abs));

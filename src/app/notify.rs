@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::index::Line;
 
 use super::App;
 
@@ -136,7 +136,6 @@ fn prompt_line(session: &crate::session::Session) -> Option<String> {
     let text = {
         let term = session.term.lock();
         let history = term.grid().history_size() as i64;
-        let cols = term.grid().columns();
         let screen = Dimensions::screen_lines(term.grid()) as i64;
         let start_line = start_abs - history;
         let end_line = end_abs - history;
@@ -144,9 +143,7 @@ fn prompt_line(session: &crate::session::Session) -> Option<String> {
         if start_line < -history || end_line >= screen {
             return None;
         }
-        let start = Point::new(Line(start_line as i32), Column(0));
-        let end = Point::new(Line(end_line as i32), Column(cols - 1));
-        term.bounds_to_string(start, end)
+        crate::session::lines_text(&term, Line(start_line as i32), Line(end_line as i32))
     };
     // 알림 한 줄에 들어가도록 개행·연속 공백을 접고 길이를 자른다.
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");

@@ -4,11 +4,11 @@
 //! 사용자 몫이다.
 
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::index::Line;
 
 use super::App;
 use crate::ai;
-use crate::session::AppEvent;
+use crate::session::{AppEvent, lines_text};
 
 /// AI 명령 생성 바의 상태.
 pub(super) enum AiState {
@@ -60,12 +60,8 @@ impl App {
             let grid = term.grid();
             let history = grid.history_size() as i32;
             let cursor_line = grid.cursor.point.line.0;
-            let cols = grid.columns();
             let start_line = (cursor_line - CONTEXT_LINES).max(-history);
-            let text = term.bounds_to_string(
-                Point::new(Line(start_line), Column(0)),
-                Point::new(Line(cursor_line), Column(cols - 1)),
-            );
+            let text = lines_text(&term, Line(start_line), Line(cursor_line));
             truncate_tail(text, CONTEXT_MAX_BYTES)
         };
         let last_exit = pane
