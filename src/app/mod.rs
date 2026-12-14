@@ -43,7 +43,7 @@ use winit::event::{Modifiers, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-use crate::layout::{Pane, PaneNode, Rect, SplitDir};
+use crate::layout::{DEFAULT_TITLE, Pane, PaneNode, Rect, SplitDir};
 use crate::session::AppEvent;
 use crate::{config, mux, renderer, session};
 
@@ -62,6 +62,14 @@ struct Tab {
 }
 
 impl Tab {
+    fn new(root: PaneNode, focused: usize) -> Self {
+        Self {
+            root,
+            focused,
+            zoomed: false,
+        }
+    }
+
     /// 이 탭의 페인 배치.
     ///
     /// 배치를 계산하는 곳이 셋(히트 테스트·PTY 리사이즈·렌더)이라 여기로 모았다.
@@ -119,6 +127,18 @@ impl State {
         tab.root.pane(tab.focused).expect("포커스된 페인 없음")
     }
 
+    /// 그 페인이 있는 탭의 인덱스. 페인이 이미 닫혔으면 None.
+    fn tab_index_of(&self, pane_id: usize) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|t| t.root.pane(pane_id).is_some())
+    }
+
+    /// 창 제목을 포커스된 페인의 제목에 맞춘다.
+    fn sync_title(&self) {
+        self.window.set_title(&self.focused_pane().display_title());
+    }
+
     fn content_rect(&self) -> Rect {
         content_rect(&self.window, &self.renderer)
     }
@@ -149,6 +169,21 @@ impl State {
             if let Some(pane) = self.tabs[tab_index].root.pane(id) {
                 pane.session.resize(self.window_size(rect));
             }
+        }
+    }
+
+    /// 창 크기·셀 크기가 바뀌었을 때 모든 탭의 PTY 크기를 새 배치에 맞춘다.
+    fn relayout_all(&self) {
+        for i in 0..self.tabs.len() {
+            self.relayout_tab(i);
+        }
+    }
+
+    /// 탭의 줌을 푼다. 가려져 있던 페인들의 PTY 크기도 다시 맞춘다.
+    fn unzoom(&mut self, tab_index: usize) {
+        if self.tabs[tab_index].zoomed {
+            self.tabs[tab_index].zoomed = false;
+            self.relayout_tab(tab_index);
         }
     }
 }
@@ -261,12 +296,22 @@ impl App {
             self.config.scrollback,
             self.config.kitty_keyboard,
         );
-        Pane {
-            id,
-            session,
-            title: "zsh".to_string(),
-            unseen_exit: None,
-        }
+        Pane::new(id, session)
+    }
+
+    /// 데몬의 기존 세션에 붙은 페인을 만든다. 세션이 이미 사라졌으면 None —
+    /// 그때는 페인 ID를 소비하지 않는다.
+    fn attach_pane(&mut self, session_id: u64, ws: WindowSize) -> Option<Pane> {
+        let id = self.next_pane_id;
+        let session = session::Session::attach(
+            session::EventProxy::new(self.proxy.clone(), id),
+            session_id,
+            ws,
+            self.config.scrollback,
+            self.config.kitty_keyboard,
+        )?;
+        self.next_pane_id += 1;
+        Some(Pane::new(id, session))
     }
 
     fn new_tab(&mut self) {
@@ -275,11 +320,7 @@ impl App {
         let pane = self.make_pane(rect);
         let id = pane.id;
         let state = self.state.as_mut().unwrap();
-        state.tabs.push(Tab {
-            root: PaneNode::Leaf(pane),
-            focused: id,
-            zoomed: false,
-        });
+        state.tabs.push(Tab::new(PaneNode::Leaf(pane), id));
         state.active = state.tabs.len() - 1;
         self.preedit = None;
         state.window.request_redraw();
@@ -289,30 +330,13 @@ impl App {
     /// 데몬의 기존 세션 ID에 붙어 새 탭으로 복원한다.
     fn attach_tab(&mut self, session_id: u64) {
         let Some(state) = &self.state else { return };
-        let id = self.next_pane_id;
         let ws = state.window_size(state.content_rect());
-        let Some(session) = session::Session::attach(
-            session::EventProxy::new(self.proxy.clone(), id),
-            session_id,
-            ws,
-            self.config.scrollback,
-            self.config.kitty_keyboard,
-        ) else {
+        let Some(pane) = self.attach_pane(session_id, ws) else {
             return; // 세션이 이미 사라졌으면 건너뛴다
         };
-        self.next_pane_id += 1;
-        let pane = Pane {
-            id,
-            session,
-            title: "zsh".to_string(),
-            unseen_exit: None,
-        };
+        let id = pane.id;
         let state = self.state.as_mut().unwrap();
-        state.tabs.push(Tab {
-            root: PaneNode::Leaf(pane),
-            focused: id,
-            zoomed: false,
-        });
+        state.tabs.push(Tab::new(PaneNode::Leaf(pane), id));
         state.window.request_redraw();
     }
 
@@ -346,11 +370,7 @@ impl App {
     /// (셸이 이미 exit한 경우 — TermEvent::Exit).
     fn close_pane(&mut self, pane_id: usize, kill: bool, event_loop: &ActiveEventLoop) {
         let Some(state) = &mut self.state else { return };
-        let Some(tab_index) = state
-            .tabs
-            .iter()
-            .position(|t| t.root.pane(pane_id).is_some())
-        else {
+        let Some(tab_index) = state.tab_index_of(pane_id) else {
             return;
         };
 
@@ -391,8 +411,7 @@ impl App {
         if index < state.tabs.len() && index != state.active {
             state.active = index;
             self.preedit = None;
-            let title = state.focused_pane().display_title();
-            state.window.set_title(&title);
+            state.sync_title();
             state.window.request_redraw();
             // 활성 탭도 복원 대상이다 (재시작 시 같은 탭이 앞에 오도록).
             self.save_layout();
@@ -403,19 +422,11 @@ impl App {
     /// 앞으로 가져온다. 다른 페인이 줌돼 있으면 풀어야 대상이 보인다.
     fn focus_pane_from_cli(&mut self, pane_id: usize) {
         let Some(state) = &mut self.state else { return };
-        let Some(tab_index) = state
-            .tabs
-            .iter()
-            .position(|t| t.root.pane(pane_id).is_some())
-        else {
+        let Some(tab_index) = state.tab_index_of(pane_id) else {
             return; // 그 사이 페인이 닫혔다
         };
-        let tab = &mut state.tabs[tab_index];
-        if tab.focused != pane_id {
-            if tab.zoomed {
-                tab.zoomed = false;
-                state.relayout_tab(tab_index);
-            }
+        if state.tabs[tab_index].focused != pane_id {
+            state.unzoom(tab_index);
             state.tabs[tab_index].focused = pane_id;
             self.preedit = None;
         }
@@ -450,11 +461,7 @@ impl App {
     fn move_focus(&mut self, dx: f32, dy: f32) {
         let Some(state) = &mut self.state else { return };
         // 줌 중에는 배치에 페인이 하나뿐이라 옮겨갈 곳이 없다. 먼저 푼다.
-        let active = state.active;
-        if state.tabs[active].zoomed {
-            state.tabs[active].zoomed = false;
-            state.relayout_tab(active);
-        }
+        state.unzoom(state.active);
         let rects = state.pane_rects();
         let focused = state.active_tab().focused;
         let Some(&(_, from)) = rects.iter().find(|(id, _)| *id == focused) else {
@@ -553,9 +560,7 @@ impl App {
             return;
         }
         state.renderer.set_font_size(pt);
-        for i in 0..state.tabs.len() {
-            state.relayout_tab(i);
-        }
+        state.relayout_all();
         state.window.request_redraw();
     }
 
@@ -670,7 +675,7 @@ impl App {
                     .root
                     .pane(t.focused)
                     .map(|p| p.display_title())
-                    .unwrap_or_else(|| "zsh".to_string());
+                    .unwrap_or_else(|| DEFAULT_TITLE.to_string());
                 // 줌 중에는 다른 페인이 사라진 것처럼 보이므로 표시가 필요하다.
                 // tmux가 윈도우 플래그에 Z를 붙이는 것과 같은 관례.
                 let title = if t.zoomed {
@@ -823,9 +828,7 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::Renamed { pane_id } => {
                 let state = self.state.as_ref().unwrap();
                 if state.focused_pane().id == pane_id {
-                    state
-                        .window
-                        .set_title(&state.focused_pane().display_title());
+                    state.sync_title();
                 }
                 state.window.request_redraw(); // 탭 바
             }
@@ -877,9 +880,7 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::Resized(size) => {
                 let state = self.state.as_mut().unwrap();
                 state.renderer.resize(size.width, size.height);
-                for i in 0..state.tabs.len() {
-                    state.relayout_tab(i);
-                }
+                state.relayout_all();
                 state.window.request_redraw();
             }
             // 배율이 다른 모니터로 창을 옮기면 폰트 픽셀 크기를 다시 맞춘다.
@@ -888,9 +889,7 @@ impl ApplicationHandler<AppEvent> for App {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 let state = self.state.as_mut().unwrap();
                 state.renderer.set_scale_factor(scale_factor as f32);
-                for i in 0..state.tabs.len() {
-                    state.relayout_tab(i);
-                }
+                state.relayout_all();
                 state.window.request_redraw();
             }
             // 파일 드롭 → 셸 인용된 경로 붙여넣기 (여러 파일은 이벤트가
@@ -1040,11 +1039,7 @@ impl App {
         let Some(focused) = focused else { return false };
 
         let state = self.state.as_mut().unwrap();
-        state.tabs.push(Tab {
-            root,
-            focused,
-            zoomed: false,
-        });
+        state.tabs.push(Tab::new(root, focused));
         state.relayout_tab(state.tabs.len() - 1);
         state.window.request_redraw();
         true
@@ -1065,27 +1060,14 @@ impl App {
         match node {
             PaneNode::Empty => None,
             PaneNode::Leaf(session_id) => {
-                let id = self.next_pane_id;
                 let ws = sizes
                     .iter()
                     .find(|(sid, _)| *sid == session_id)
                     .map(|(_, ws)| *ws)
                     .unwrap_or(fallback);
-                let session = session::Session::attach(
-                    session::EventProxy::new(self.proxy.clone(), id),
-                    session_id,
-                    ws,
-                    self.config.scrollback,
-                    self.config.kitty_keyboard,
-                )?;
-                self.next_pane_id += 1;
-                attached.push((session_id, id));
-                Some(PaneNode::Leaf(Pane {
-                    id,
-                    session,
-                    title: "zsh".to_string(),
-                    unseen_exit: None,
-                }))
+                let pane = self.attach_pane(session_id, ws)?;
+                attached.push((session_id, pane.id));
+                Some(PaneNode::Leaf(pane))
             }
             PaneNode::Split {
                 dir,
@@ -1095,17 +1077,8 @@ impl App {
             } => {
                 let first = self.build_pane_tree(*first, sizes, fallback, attached);
                 let second = self.build_pane_tree(*second, sizes, fallback, attached);
-                match (first, second) {
-                    (Some(a), Some(b)) => Some(PaneNode::Split {
-                        dir,
-                        ratio,
-                        first: Box::new(a),
-                        second: Box::new(b),
-                    }),
-                    // 한쪽이 죽었으면 남은 자식으로 접는다 (remove와 동일 규칙).
-                    (Some(a), None) | (None, Some(a)) => Some(a),
-                    (None, None) => None,
-                }
+                // 한쪽이 죽었으면 남은 자식으로 접는다 (remove와 동일 규칙).
+                PaneNode::join(dir, ratio, first, second)
             }
         }
     }
@@ -1113,11 +1086,7 @@ impl App {
     /// 세션(PTY)에서 올라온 터미널 이벤트를 처리한다.
     fn on_term_event(&mut self, pane_id: usize, event: TermEvent, event_loop: &ActiveEventLoop) {
         let state = self.state.as_mut().unwrap();
-        let Some(tab_index) = state
-            .tabs
-            .iter()
-            .position(|t| t.root.pane(pane_id).is_some())
-        else {
+        let Some(tab_index) = state.tab_index_of(pane_id) else {
             return;
         };
         match event {
@@ -1137,9 +1106,7 @@ impl App {
                     pane.title = title.clone();
                 }
                 if tab_index == state.active && state.tabs[tab_index].focused == pane_id {
-                    state
-                        .window
-                        .set_title(&state.focused_pane().display_title());
+                    state.sync_title();
                 }
                 state.window.request_redraw();
             }

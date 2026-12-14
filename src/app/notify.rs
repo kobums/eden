@@ -172,11 +172,7 @@ impl App {
         exit: Option<i32>,
     ) {
         let Some(state) = &mut self.state else { return };
-        let Some(tab_index) = state
-            .tabs
-            .iter()
-            .position(|t| t.root.pane(pane_id).is_some())
-        else {
+        let Some(tab_index) = state.tab_index_of(pane_id) else {
             return; // 페인이 이미 닫혔다
         };
         // 보고 있지 않을 때 끝났으면 탭 바에 점을 남긴다. 알림과 달리 임계
@@ -208,11 +204,7 @@ impl App {
     /// OSC 9/777 알림 (reader 스레드가 보낸 이벤트).
     pub(super) fn on_osc_notify(&mut self, pane_id: usize, title: Option<String>, body: String) {
         let Some(state) = &self.state else { return };
-        let Some(tab_index) = state
-            .tabs
-            .iter()
-            .position(|t| t.root.pane(pane_id).is_some())
-        else {
+        let Some(tab_index) = state.tab_index_of(pane_id) else {
             return;
         };
         if !should_notify_osc(

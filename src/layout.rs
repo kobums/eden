@@ -85,6 +85,9 @@ impl Rect {
     }
 }
 
+/// 셸이 OSC 0/2로 제목을 정하기 전까지 탭에 보이는 제목.
+pub const DEFAULT_TITLE: &str = "zsh";
+
 pub struct Pane {
     pub id: usize,
     pub session: Session,
@@ -96,6 +99,15 @@ pub struct Pane {
 }
 
 impl Pane {
+    pub fn new(id: usize, session: Session) -> Self {
+        Self {
+            id,
+            session,
+            title: DEFAULT_TITLE.to_string(),
+            unseen_exit: None,
+        }
+    }
+
     /// 탭에 보일 제목 — `eden rename`으로 붙인 세션 이름이 있으면 그것,
     /// 없으면 셸이 OSC 0/2로 정한 제목. 이름은 사용자가 의도해서 붙인 것이라
     /// 프로그램이 매번 바꾸는 OSC 제목보다 우선한다.
@@ -135,6 +147,28 @@ pub enum PaneNode<P = Pane> {
         first: Box<PaneNode<P>>,
         second: Box<PaneNode<P>>,
     },
+}
+
+impl<P> PaneNode<P> {
+    /// 두 자식으로 Split을 만든다. 한쪽이 없으면(죽은 세션·attach 실패) 남은
+    /// 자식으로 접는다 — `remove`가 형제를 부모 자리로 올리는 것과 같은 규칙이다.
+    pub fn join(
+        dir: SplitDir,
+        ratio: f32,
+        first: Option<PaneNode<P>>,
+        second: Option<PaneNode<P>>,
+    ) -> Option<PaneNode<P>> {
+        match (first, second) {
+            (Some(a), Some(b)) => Some(PaneNode::Split {
+                dir,
+                ratio,
+                first: Box::new(a),
+                second: Box::new(b),
+            }),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
 }
 
 impl<P: PaneId> PaneNode<P> {
